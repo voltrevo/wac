@@ -1,0 +1,26 @@
+// A page with two share buttons: one for the page's own address and one for a link elsewhere, each showing how the
+// share went. What `test/share_live.test.ts` builds and clicks, with the browser's share sheet there and not there.
+
+import { ElementEvent, Node, Page, Ui, html.button, html.p, html.span } from "../src/page.wac";
+import { when } from "../src/line.wac";
+import { Ticket } from "core";
+
+Node app(Ui ui, Page page) {
+  auto said = ui.state("…");
+  return <p>
+    <button id="mine" onclick={(ElementEvent e) => {
+      Ticket<string> t = page.share("", "A page worth a look");
+      when(t, () => { said.set(t.value()); });
+    }}>share this page</button>
+    <button id="there" onclick={(ElementEvent e) => {
+      Ticket<string> t = page.share("elsewhere/?x=1", "");
+      when(t, () => { said.set(t.value()); });
+    }}>share a link</button>
+    <span id="said">{said.get()}</span>
+  </p>;
+}
+
+export async i32 main(Page page) {
+  page.mount((Ui ui) => app(ui, page));
+  return 0;
+}

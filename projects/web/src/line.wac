@@ -185,8 +185,16 @@ export static i32 PAGE_NAVIGATE = 38;
 export static i32 PAGE_LINKS = 39;
 /** `text`: what the page is, in a sentence — its `<meta name="description">`, which a search engine shows. */
 export static i32 PAGE_DESCRIBE = 40;
+/**
+ * **A link shared**: `text` the link — empty for the page's own address, without its `#` part — and `bytes` a sentence
+ * to go with it → `text` how it went. The browser's share sheet (`navigator.share`) where it has one: `"shared"`, or
+ * `"cancelled"` when the person closed it. Where it has none, or it fails otherwise, the link is copied to the
+ * clipboard: `"copied"`. `""` when neither could be done. A browser allows either only just after a tap or a key, so a
+ * program asks from that handler.
+ */
+export static i32 PAGE_SHARE = 41;
 /** How many request numbers the capability takes. */
-export static i32 PAGE_COUNT = 41;
+export static i32 PAGE_COUNT = 42;
 
 /**
  * **A surface: a canvas a worker draws itself**, rather than sending every frame's pixels to the document — and, in
@@ -453,4 +461,6 @@ export struct PageLine {
   void unstore(this, string key) { this.tell(PAGE_STORE, 1 as i64, 0 as i64, key, u8[]()); }
   /** The audio's state, or with `resume` a resume of it (`PAGE_AUDIO`). */
   Ticket<Answer> audio(this, bool resume) { return this.ask(PAGE_AUDIO, (resume ? 1 : 0) as i64, 0 as i64, "", u8[]()); }
+  /** `url` shared, with `text` (`PAGE_SHARE`). */
+  Ticket<Answer> share(this, string url, string text) { return this.ask(PAGE_SHARE, 0 as i64, 0 as i64, url, text.toBytes()); }
 }

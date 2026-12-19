@@ -349,7 +349,7 @@ export string programSide() {
         // a request asked directly rather than sent in a batch is routed by. It stayed at 23 while the changes after
         // that were added, which nobody saw because each of them travels in a batch; `PAGE_ZONE` is asked.
         // `PAGE_COUNT` in `src/line.wac`: a request numbered past it is not this host's, and goes on to `next`.
-        const BASE = 4096, COUNT = 41;
+        const BASE = 4096, COUNT = 42;
         const NONE = new Uint8Array(0), dec = new TextDecoder(), enc = new TextEncoder();
         const lo = (v) => Number(BigInt.asIntN(32, v)), hi = (v) => Number(v >> 32n);
         const pair = (high, low) => (BigInt(high) << 32n) | BigInt(low >>> 0);
@@ -369,7 +369,7 @@ export string programSide() {
         // **What the document said that the program has not asked for yet**, and the requests waiting for it.
         // An event or a file is answered later, never inside the request that asked — so each runs the
         // program on in a turn of its own, and renders before the next.
-        const events = [], eventAsks = [], files = [], fileAsks = [], frames = new Map(), values = new Map(), stores = new Map(), audios = new Map();
+        const events = [], eventAsks = [], files = [], fileAsks = [], frames = new Map(), values = new Map(), stores = new Map(), audios = new Map(), shares = new Map();
         let at = where, locationAsks = [], lastFrame = 0, lastValue = 0;
         // **The page's path on its site** (`PAGE_PATH`), as the document worked it out from its address (`wacRouteOf`).
         let path = route ?? "/", pathAsks = [];
@@ -447,6 +447,8 @@ export string programSide() {
             case 35: return send(["store", text, dec.decode(bytes), a !== 0n]);
             // The audio is the document's: its state, or a resume, goes there and back (`PAGE_AUDIO`).
             case 36: { const req = ++lastValue; audios.set(req, id); return send(["audio", req, a !== 0n]); }
+            // The share sheet and the clipboard are the document's (`PAGE_SHARE`): there and back.
+            case 41: { const req = ++lastValue; shares.set(req, id); return send(["share", req, text, dec.decode(bytes)]); }
             case 23: return send(["sound", lo(a), Number(b), bytes], wacOwn(bytes));
             case 24: {
               // When, by the page's clock, and how far in: two little-endian f64s, when the program gave them.
@@ -802,6 +804,7 @@ export string programSide() {
               if (id !== undefined) answer(id, 0, m[2], m[3] === null ? NONE : enc.encode(m[3]), 0n, 0n, m[3] === null ? 0 : 1);
               return;
             }
+            case "shared": { const id = shares.get(m[1]); shares.delete(m[1]); if (id !== undefined) answer(id, 0, m[2], NONE, 0n, 0n, 0); return; }
             case "timer": { const id = frames.get(m[1]); frames.delete(m[1]); if (id !== undefined) answer(id, 0, "", NONE, 0n, 0n, 0); return; }
           }
         };
@@ -2140,6 +2143,19 @@ export string documentSide() {
             }
             c.resume().then(() => emit(["audio", req, c.state, null]),
                             (e) => emit(["audio", req, c.state, String(e?.message ?? e)]));
+          },
+          // **A link shared** (`PAGE_SHARE`): the share sheet where the browser has one, and the clipboard where it has
+          // none or the sheet fails for any reason but the person closing it. Either needs a recent gesture.
+          share: (req, url, text) => {
+            const said = (how) => emit(["shared", req, how]);
+            const link = url ? new URL(url, location.href).href : location.href.split("#")[0];
+            const copy = () => {
+              if (!navigator.clipboard?.writeText) return said("");
+              navigator.clipboard.writeText(link).then(() => said("copied"), () => said(""));
+            };
+            const data = text ? { title: document.title, text, url: link } : { title: document.title, url: link };
+            if (!navigator.share || (navigator.canShare && !navigator.canShare(data))) return copy();
+            navigator.share(data).then(() => said("shared"), (e) => (e?.name === "AbortError" ? said("cancelled") : copy()));
           },
           stored: (req, key) => {
             let v = null;
