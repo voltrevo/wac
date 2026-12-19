@@ -20,7 +20,7 @@ sorted arrays of the ~1,450 code points whose mapping differs from themselves, a
 over them.
 
 Printability is generated the same way into a *separate* file, `src/printable.wac`. It is a
-predicate that 292,464 code points answer yes to, so it is stored as 733 sorted ranges rather than as
+predicate that 297,267 code points answer yes to, so it is stored as 737 sorted ranges rather than as
 entries, and `isPrintable` binary searches for the last range starting at or before the code point.
 
 **The separate file is the point, not tidiness.** A constant array becomes one immutable global whose

@@ -157,7 +157,7 @@ Nd Pc` and the two zero-width joiners. Accepting any well-formed UTF-8 instead w
 The tables are not the obstacle: `packages/unicode/tools/gentables.ts` already generates range
 tables from the host, and `\p{ID_Start}` would answer this the way `iswprint` answers
 `isPrintable`. The cost is that a module's constant arrays are all emitted when it is linked — the
-reason `printable.wac` keeps its 733 ranges out of `tables.wac` — so two more range tables here
+reason `printable.wac` keeps its 737 ranges out of `tables.wac` — so two more range tables here
 would be carried by every program that parses JSON, to accept a manifest key nobody needs to write
 unquoted. Quoting the name always works. These are the 12 cases in the status table, and
 each one is listed in `test/wac/json5_test.wac` with the assertion that it *still* diverges, so the

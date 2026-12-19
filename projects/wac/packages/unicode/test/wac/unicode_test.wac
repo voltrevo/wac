@@ -3,7 +3,7 @@
 // The tables were *generated* from the host, so checking them against it looks circular — and for the
 // mapping values it partly is. What is not circular, and is what these tests are for:
 //
-//   - the **lookup** is right. A binary search over 1,459 sorted pairs is exactly the kind of code
+//   - the **lookup** is right. A binary search over 1,487 sorted pairs is exactly the kind of code
 //     that is off by one at the ends, and the generator has no opinion about it.
 //   - the **boundary** is where it is claimed to be. Simple mapping only: where the host maps one
 //     code point to several, this must leave it alone, and the oracle enumerates those code points
@@ -521,7 +521,7 @@ export async string test_random_byte_strings_never_crash_the_decoder(Sys sys) {
 /**
  * `isPrintable` agrees with the host over every code point.
  *
- * The table is 733 ranges, so the failure mode is not a wrong value but a wrong *boundary*: the first
+ * The table is 737 ranges, so the failure mode is not a wrong value but a wrong *boundary*: the first
  * and last code point of every range, and the code point either side of each, are what a binary
  * search for "the last range starting at or before this" gets wrong. Answered as the transitions,
  * which *are* those boundaries — so a disagreement names the one that moved rather than counting how
