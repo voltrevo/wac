@@ -15,16 +15,33 @@ import { Daemon, start, stop } from "../../../wactest/src/daemon.wac";
 import { quoted } from "../../../wactest/src/childenv.wac";
 import { freshDir } from "../../../wactest/src/host.wac";
 import { flatten } from "core";
+import { openClientInitial } from "../../src/initial.wac";
+import { cryptoStream } from "../../src/frame.wac";
 
 static string CLIENT = "packages/quic/test/quicclient.ts";
 
 /**
  * The first datagram quinn sends, or empty with `t` already told why.
  *
+ * **Not always the whole ClientHello.** Since the rustls in Deno 2.9.9 began offering a
+ * post-quantum key share, the ClientHello is about 1,460 bytes and quinn cuts it across two
+ * Initials, so this one holds a prefix of it. A test about one packet's header or keys wants this;
+ * a test about the ClientHello wants `aFirstFlight`.
+ */
+export u8[] anInitial(T t, Clock clock, Env env, Files fs, Net net, Procs procs, string name) {
+  u8[][] flight = aFirstFlight(t, clock, env, fs, net, procs, name);
+  return flight.len() == 0 ? u8[]() : flight[0];
+}
+
+/**
+ * Every Initial quinn sends before hearing back — as many as its ClientHello needs — or empty with
+ * `t` already told why.
+ *
  * The client retransmits its flight, so a caller that missed the first datagram gets another —
  * which is why the read is retried rather than being a single bounded wait.
  */
-export u8[] anInitial(T t, Clock clock, Env env, Files fs, Net net, Procs procs, string name) {
+export u8[][] aFirstFlight(T t, Clock clock, Env env, Files fs, Net net, Procs procs,
+                           string name) {
   string dir = "\{flatten(env.cwd().wait()).unwrap()}/.cache/quic/\{name}";
   string whyDir = freshDir(fs, dir);
   t.isTrue(whyDir == "", whyDir);
@@ -33,29 +50,56 @@ export u8[] anInitial(T t, Clock clock, Env env, Files fs, Net net, Procs procs,
   Datagrams? sock = sockBind.ok();
   if (sock is null) {
     t.fail("our socket did not bind — \{sockBind.isErr() ? "\{sockBind.err()!}" : ""}");
-    return u8[]();
+    return u8[][]();
   }
   Daemon d = start(procs, "deno run -A --unstable-net \{quoted(CLIENT)} \{sock!.port}", "\{dir}/client.log");
   if (!d.ok()) {
     t.fail("the QUIC client did not start — \{d.error}");
     sock!.close();
-    return u8[]();
+    return u8[][]();
   }
 
-  u8[] got = u8[]();
-  for (i32 i = 0; i < 40 && got.len() == 0; i++) {
+  // Gathered until the CRYPTO stream they carry is one whole handshake message. A retransmission
+  // repeats the flight under new packet numbers, and quinn's comes a second after the first, so a
+  // flight that is whole stops this long before one could arrive.
+  u8[][] got = u8[][]();
+  for (i32 i = 0; i < 40 && !helloWhole(got); i++) {
     auto pGot = flatten(clock.within(sock!.receive(), 1000).wait());
     if (pGot.isErr()) { continue; }
     Datagram dg = pGot.unwrap();
-    if (dg.error == "" && dg.bytes.len() > 0) { got = dg.bytes; }
+    if (dg.error == "" && dg.bytes.len() > 0) {
+      u8[][] more = u8[][].filled(got.len() + 1, dg.bytes);
+      for (i32 k = 0; k < got.len(); k++) { more[k] = got[k]; }
+      got = more;
+    }
   }
-  if (got.len() == 0) {
-    t.fail("Deno's QUIC client sent no Initial. It said: " +
+  if (!helloWhole(got)) {
+    t.fail("Deno's QUIC client sent no whole ClientHello in \{got.len()} datagrams. It said: " +
            string.fromBytes(flatten(fs.readFile("\{dir}/client.log").wait()).orElse(u8[]())));
+    got = u8[][]();
   }
 
   stop(procs, d);
   sock!.close();
   fs.remove(dir, true).wait();
   return got;
+}
+
+/** Whether the Initials' CRYPTO stream is exactly one handshake message, header and all. */
+bool helloWhole(u8[][] packets) {
+  if (packets.len() == 0) { return false; }
+  i32 total = 0;
+  for (i32 i = 0; i < packets.len(); i++) { total = total + openClientInitial(packets[i], false).len(); }
+  u8[] joined = u8[].filled(total, 0);
+  i32 at = 0;
+  for (i32 i = 0; i < packets.len(); i++) {
+    u8[] p = openClientInitial(packets[i], false);
+    if (p.len() == 0) { return false; }
+    joined.copyFrom(p, 0, at, p.len());
+    at = at + p.len();
+  }
+  u8[] c = cryptoStream(joined).data;
+  if (c.len() < 4) { return false; }
+  i32 n = (c[1] as i32 << 16) | (c[2] as i32 << 8) | c[3] as i32;
+  return c.len() == 4 + n;
 }

@@ -172,7 +172,9 @@ Deno's QUIC API answers, and `Client.streamBytes` reads that back out of the pac
 drives with frames out of order, with a gap, and with another stream's frames mixed in.
 
 **And the mirror: a real QUIC client completes a handshake with our server.** `src/server.wac` reads
-a client's Initial and answers with one datagram carrying an Initial and a Handshake packet — the
+a client's first flight — one Initial, or two when the ClientHello carries a post-quantum key share
+too big for one — answers in X25519MLKEM768 when the client offers it and x25519 otherwise, and
+replies with one datagram carrying an Initial and a Handshake packet — the
 ServerHello, EncryptedExtensions with transport parameters and ALPN, the Certificate, an RSA-PSS
 CertificateVerify and the Finished. `Deno.connectQuic` resolves against it — and then opens a bidirectional stream, which the server
 reads out of a 1-RTT packet and answers on. design/system 0007 step 6.
