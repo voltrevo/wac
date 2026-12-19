@@ -19,7 +19,7 @@ import { Elements } from "./element.wac";
 import { Page, Size } from "./page.wac";
 import { ORIGIN_CAPABILITY, ORIGIN_COUNT, ORIGIN_VERSION, ORIGIN_FETCH, ORIGIN_OPEN, ORIGIN_SEND, ORIGIN_NEXT, ORIGIN_CLOSE,
          MESSAGE_TEXT, MESSAGE_CLOSED, Reply, requestParts, RequestParts } from "./origin.wac";
-import { Change, Happened, PAGE_AUDIO, PAGE_BATCH, PAGE_CAPABILITY, batchOf, PAGE_COUNT, PAGE_EVENT, PAGE_ONE_AT_A_TIME, PAGE_FILE, PAGE_FRAME, PAGE_GAIN, PAGE_GO, PAGE_LOCATION, PAGE_VISIBLE, PAGE_ZONE, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, PAGE_SURFACE, PAGE_FULLSCREEN, PAGE_PLAY, PAGE_SOUND, PAGE_STOP, PAGE_TYPE_TEXT,
+import { Change, Happened, PAGE_AUDIO, PAGE_SHARE, PAGE_BATCH, PAGE_CAPABILITY, batchOf, PAGE_COUNT, PAGE_EVENT, PAGE_ONE_AT_A_TIME, PAGE_FILE, PAGE_FRAME, PAGE_GAIN, PAGE_GO, PAGE_LOCATION, PAGE_VISIBLE, PAGE_ZONE, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, PAGE_SURFACE, PAGE_FULLSCREEN, PAGE_PLAY, PAGE_SOUND, PAGE_STOP, PAGE_TYPE_TEXT,
          PAGE_VALUE, PAGE_VERSION, PageLine, eventAnswer, highOf, lowOf, quadAt, getF64 } from "./line.wac";
 
 /** Where this document's `wac.page` numbers start, as a host would choose them. */
@@ -523,6 +523,12 @@ export struct TestDoc {
         if (this.audio != "closed") { this.audio = "running"; }
       }
       this.answerWith(id, this.audio, u8[](), 0 as i64, 0 as i64, 0);
+      return;
+    }
+    // A share is recorded, so a test can say what the program shared; it answers as a browser with a share sheet does.
+    if (k == PAGE_SHARE) {
+      this.said = this.said + "share " + text + " " + string.fromBytes(bytes) + "\n";
+      this.answerWith(id, "shared", u8[](), 0 as i64, 0 as i64, 0);
       return;
     }
     if (k == PAGE_STORED) {

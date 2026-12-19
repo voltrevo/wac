@@ -649,3 +649,24 @@ export string test_the_audio_runs_only_once_the_program_resumes_it() {
   t.eqI32(count(doc.said, "audio resume\n"), 1, "one resume, the program's");
   return t.report();
 }
+
+async string shareAsked(Page page) { return await page.share("", "A game worth a look"); }
+
+Ticket<string> startShareAsked(Page page) {
+  schedule page.take;
+  return shareAsked(page);
+}
+
+/** **A link is shared by asking the host** (`PAGE_SHARE`), which hears the link and the sentence and says how it went. */
+export string test_a_share_is_asked_of_the_host_and_answered() {
+  Check t = Check.create();
+  TestDoc doc = TestDoc.create();
+  Page page = doc.page();
+  schedule page.take;
+  Ticket<string> done = startShareAsked(page);
+  page.drain();
+  t.isTrue(done.settled(), "the share was answered");
+  t.eqStr(done.value(), "shared", "as a browser with a share sheet answers");
+  t.eqI32(count(doc.said, "share  A game worth a look\n"), 1, "the host heard the page's own address asked for, and the sentence");
+  return t.report();
+}

@@ -24,7 +24,7 @@ import { Answer, FAULT_UNSUPPORTED, Provider } from "std";
 import { Map, Queue, Result, Ticket, Vec, hashI32, i32Eq } from "core";
 import { Element, ElementEvent, Listen, whyNotAttr, whyNotTag } from "./element.wac";
 import { Page, Sound, Voice } from "./page.wac";
-import { Change, Happened, PAGE_AUDIO, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, PAGE_ATTR, PAGE_BATCH, PAGE_CAPABILITY, PAGE_COUNT, PAGE_DOWNLOAD, PAGE_EVENT, PAGE_FILE,
+import { Change, Happened, PAGE_AUDIO, PAGE_SHARE, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, PAGE_ATTR, PAGE_BATCH, PAGE_CAPABILITY, PAGE_COUNT, PAGE_DOWNLOAD, PAGE_EVENT, PAGE_FILE,
          PAGE_FOCUS, PAGE_FRAME, PAGE_LISTEN, PAGE_LOCATION, PAGE_LOG, PAGE_MAKE, PAGE_MAKE_TEXT, PAGE_MOVE,
          PAGE_FULLSCREEN, PAGE_GAIN, PAGE_GO, PAGE_PIXELS, PAGE_SURFACE, PAGE_PIXELS_IN, PAGE_PLAY, PAGE_PROP, PAGE_REMOVE, PAGE_SCROLL, PAGE_SELECT, PAGE_SOUND, PAGE_STOP, PAGE_TEXT, PAGE_TITLE,
          PAGE_TYPE_TEXT, PAGE_VALUE, PAGE_VERSION, PAGE_VISIBLE, PAGE_ZONE, batchOf, eventAnswer, getF64, highOf, lowOf, quadAt, when } from "./line.wac";
@@ -219,6 +219,14 @@ export struct PageServer {
                              : Answer(0, "", v.err()!.toBytes(), 0 as i64, 0 as i64, 1));
         });
       }
+      return t;
+    }
+    // **A window shares through this page**: the share sheet, or the clipboard, is the browser's, and a gesture in the
+    // window is a gesture on this page.
+    if (k == PAGE_SHARE) {
+      Ticket<Answer> t;
+      Ticket<string> s = this.page.share(text, string.fromBytes(bytes));
+      when(s, () => { t.resolve(Answer(0, s.value(), u8[](), 0 as i64, 0 as i64, 0)); });
       return t;
     }
     // **A window has no store of its own yet**: the page it is drawn in has one for its whole origin, which every

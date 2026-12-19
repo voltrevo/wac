@@ -44,7 +44,7 @@ export * as html from "./tags.wac";
 export { Element, ElementEvent, Listen } from "./element.wac";
 // `wac.page` itself, for whoever answers it — a desktop drawing a program into a window, or a test.
 export { PAGE_BATCH, PAGE_CAPABILITY, PAGE_ONE_AT_A_TIME, PAGE_VERSION, Change, batchOf, PAGE_MAKE, PAGE_MAKE_TEXT, PAGE_TEXT, PAGE_ATTR, PAGE_PROP, PAGE_MOVE, PAGE_REMOVE, PAGE_LISTEN, PAGE_FOCUS, PAGE_VALUE, PAGE_PIXELS, PAGE_PIXELS_IN,
-         PAGE_SCROLL, PAGE_SELECT, PAGE_TYPE_TEXT, PAGE_TITLE, PAGE_LOG, PAGE_DOWNLOAD, PAGE_EVENT, PAGE_FILE, PAGE_FRAME, PAGE_LOCATION, PAGE_SOUND, PAGE_PLAY, PAGE_STOP, PAGE_GAIN, PAGE_GO, PAGE_SURFACE, PAGE_FULLSCREEN, PAGE_ZONE, PAGE_VISIBLE, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, HOST_SURFACE_NEW, HOST_SURFACE_DRAW, HOST_SURFACE_DRAW_IN, PAGE_COUNT, PAGE_WINDOW, Happened, PageLine, eventAnswer, happenedOf, highOf, lowOf, pair, putF64, getF64, quad, quadAt, when } from "./line.wac";
+         PAGE_SCROLL, PAGE_SELECT, PAGE_TYPE_TEXT, PAGE_TITLE, PAGE_LOG, PAGE_DOWNLOAD, PAGE_EVENT, PAGE_FILE, PAGE_FRAME, PAGE_LOCATION, PAGE_SOUND, PAGE_PLAY, PAGE_STOP, PAGE_GAIN, PAGE_GO, PAGE_SURFACE, PAGE_FULLSCREEN, PAGE_ZONE, PAGE_VISIBLE, PAGE_BACK, PAGE_ZONE_NAME, PAGE_STORED, PAGE_STORE, PAGE_PATH, PAGE_NAVIGATE, PAGE_LINKS, PAGE_DESCRIBE, PAGE_SHARE, HOST_SURFACE_NEW, HOST_SURFACE_DRAW, HOST_SURFACE_DRAW_IN, PAGE_COUNT, PAGE_WINDOW, Happened, PageLine, eventAnswer, happenedOf, highOf, lowOf, pair, putF64, getF64, quad, quadAt, when } from "./line.wac";
 export { Mounted, Ref, State, Ui, View } from "./view.wac";
 export { TestDoc, TestNode, TestSocket } from "./testdoc.wac";
 export { Prerender, drawFrames, drawing, markupOf } from "./prerender.wac";
@@ -498,6 +498,19 @@ export struct Page {
       Answer x = a.value();
       t.resolve(x.flags == 0 ? Result.Ok(x.text) : Result.Err(string.fromBytes(x.bytes)));
     });
+    return t;
+  }
+
+  /**
+   * **Share a link**: the browser's share sheet, with `url` — empty for the page's own address, without its `#` part —
+   * and `text`, a sentence to go with it. Answers how it went: `"shared"`, `"cancelled"` when the person closed the
+   * sheet, `"copied"` where the browser has no share sheet (most desktops) and the link went to the clipboard instead,
+   * or `""` when neither could be done. A browser allows it only just after a tap or a key, so call it from that handler.
+   */
+  Ticket<string> share(this, string url, string text) {
+    Ticket<string> t;
+    Ticket<Answer> a = this.line.share(url, text);
+    when(a, () => { t.resolve(a.value().text); });
     return t;
   }
 
