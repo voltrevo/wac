@@ -90,21 +90,54 @@ export u8[] receiveWithin(Clock clock, Datagrams sock, i32 ms) {
  * silence to a packet it cannot open and to one it will not talk to.
  */
 export u8[] ask(T t, Clock clock, Env env, Files fs, Net net, Procs procs, string name, u8[] datagram, i32 ms) {
+  u8[][] one = u8[][].filled(1, datagram);
+  return askFlight(t, clock, env, fs, net, procs, name, one, ms);
+}
+
+/**
+ * `ask`, with several datagrams sent in order — a client's whole first flight, when its ClientHello
+ * is too big for one Initial. A server that has only part of a ClientHello acknowledges and waits,
+ * so replaying the first packet alone gets an ACK where the test wanted a handshake.
+ */
+export u8[] askFlight(T t, Clock clock, Env env, Files fs, Net net, Procs procs, string name,
+                      u8[][] datagrams, i32 ms) {
+  u8[][] got = askFlightReplies(t, clock, env, fs, net, procs, name, datagrams, ms, 1);
+  return got.len() == 0 ? u8[]() : got[0];
+}
+
+/**
+ * `askFlight`, keeping up to `most` replies rather than the first. Each waits up to `ms`, and the
+ * first silence ends the list.
+ *
+ * For a test whose answer may not be the first datagram back: quinn acknowledges the first packet of
+ * a split ClientHello on its own, before the second arrives and there is a ServerHello to send.
+ */
+export u8[][] askFlightReplies(T t, Clock clock, Env env, Files fs, Net net, Procs procs,
+                               string name, u8[][] datagrams, i32 ms, i32 most) {
   Server s = startServer(env, fs, procs, name, false);
   if (!s.ok) {
     t.fail(s.error);
     stopServer(fs, procs, s);
-    return u8[]();
+    return u8[][]();
   }
   auto sockBind = flatten(net.bindDatagram("127.0.0.1", 0).wait());
   Datagrams? sock = sockBind.ok();
   if (sock is null) {
     t.fail("our socket did not bind — \{sockBind.isErr() ? "\{sockBind.err()!}" : ""}");
     stopServer(fs, procs, s);
-    return u8[]();
+    return u8[][]();
   }
-  sock!.sendTo("127.0.0.1", s.port, datagram).wait();
-  u8[] got = receiveWithin(clock, sock!, ms);
+  for (i32 i = 0; i < datagrams.len(); i++) {
+    sock!.sendTo("127.0.0.1", s.port, datagrams[i]).wait();
+  }
+  u8[][] got = u8[][]();
+  for (i32 i = 0; i < most; i++) {
+    u8[] one = receiveWithin(clock, sock!, ms);
+    if (one.len() == 0) { break; }
+    u8[][] more = u8[][].filled(got.len() + 1, one);
+    for (i32 k = 0; k < got.len(); k++) { more[k] = got[k]; }
+    got = more;
+  }
   sock!.close();
   stopServer(fs, procs, s);
   return got;

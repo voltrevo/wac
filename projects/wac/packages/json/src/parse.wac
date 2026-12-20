@@ -334,7 +334,7 @@ export struct Parser {
    * **It is not that the tables are unobtainable.** `packages/unicode/tools/gentables.ts` already generates range
    * tables from the host for `packages/unicode`, and `\p{ID_Start}` would answer this the same
    * way `iswprint` answers `isPrintable`. The reason not to is the one `printable.wac`'s own
-   * header gives for keeping its 733 ranges out of `tables.wac`: a module's constant arrays are
+   * header gives for keeping its 737 ranges out of `tables.wac`: a module's constant arrays are
    * all emitted when it is linked. Two more range tables here would be carried by every program
    * that parses JSON, to accept a manifest key nobody needs to write unquoted.
    */

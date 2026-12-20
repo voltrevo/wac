@@ -120,11 +120,51 @@ export i32 kindsIn(u8[] payload) {
 /** The reassembled CRYPTO stream itself, which is a ClientHello when the packet is a first flight. */
 export u8[] cryptoOf(u8[] packet) { return cryptoStream(payloadOf(packet)).data; }
 
-/** The reassembled CRYPTO stream's length. */
-export i32 cryptoLen(u8[] packet) { return cryptoStream(payloadOf(packet)).data.len(); }
+/**
+ * A first flight's payloads, decrypted and laid end to end.
+ *
+ * A ClientHello with a post-quantum key share is too big for one Initial, so the CRYPTO stream that
+ * carries it is cut across several. Their frames read as one run — the padding that ends one packet
+ * is zero bytes, which are PADDING frames wherever they sit — and the CRYPTO offsets are offsets into
+ * one stream. Empty if any packet does not open.
+ */
+export u8[] flightPayload(u8[][] packets) {
+  i32 total = 0;
+  for (i32 i = 0; i < packets.len(); i++) {
+    u8[] p = payloadOf(packets[i]);
+    if (p.len() == 0) { return u8[](); }
+    total = total + p.len();
+  }
+  u8[] out = u8[].filled(total, 0);
+  i32 at = 0;
+  for (i32 i = 0; i < packets.len(); i++) {
+    u8[] p = payloadOf(packets[i]);
+    out.copyFrom(p, 0, at, p.len());
+    at = at + p.len();
+  }
+  return out;
+}
+
+/** The CRYPTO stream a whole first flight reassembles to. */
+export i32 cryptoLen(u8[][] packets) { return cryptoStream(flightPayload(packets)).data.len(); }
 
 /** Whether every CRYPTO frame landed in the contiguous prefix — no hole, nothing early. */
-export bool cryptoWhole(u8[] packet) { return cryptoStream(payloadOf(packet)).whole; }
+export bool cryptoWhole(u8[][] packets) { return cryptoStream(flightPayload(packets)).whole; }
+
+/** The handshake message type at the front of a flight's CRYPTO stream. 1 is a ClientHello. */
+export i32 flightHandshakeType(u8[][] packets) { return handshakeTypeIn(flightPayload(packets)); }
+
+/**
+ * Whether the CRYPTO stream holds one handshake message exactly: its four-byte header's length and
+ * not a byte more or less. The first packet of a split flight holds a prefix, which is what this is
+ * here to tell apart.
+ */
+export bool helloComplete(u8[][] packets) {
+  u8[] c = cryptoStream(flightPayload(packets)).data;
+  if (c.len() < 4) { return false; }
+  i32 n = (c[1] as i32 << 16) | (c[2] as i32 << 8) | c[3] as i32;
+  return c.len() == 4 + n;
+}
 
 /** The handshake message type at the front of the CRYPTO stream. 1 is a ClientHello. */
 export i32 handshakeType(u8[] packet) {
@@ -133,22 +173,26 @@ export i32 handshakeType(u8[] packet) {
   return messageType(c);
 }
 
-ClientHello helloOf(u8[] packet) {
-  u8[] c = cryptoStream(payloadOf(packet)).data;
+ClientHello helloOf(u8[][] packets) {
+  u8[] c = cryptoStream(flightPayload(packets)).data;
+  // `messageBody` traps on less than its header says, which is what a flight short a packet holds.
+  if (!helloComplete(packets)) {
+    return ClientHello(u8[](), u8[](), u8[](), 0, false, false, false, u8[]());
+  }
   return parseClientHello(messageBody(c), suiteAes128Gcm());
 }
 
 /** The ClientHello's 32-byte random. Its length is what says the parse landed on the right bytes. */
-export i32 helloRandomLen(u8[] packet) { return helloOf(packet).random.len(); }
+export i32 helloRandomLen(u8[][] packets) { return helloOf(packets).random.len(); }
 
 /** Whether the client offered TLS 1.3, which a QUIC client must. */
-export bool helloOffersTls13(u8[] packet) { return helloOf(packet).offersTls13; }
+export bool helloOffersTls13(u8[][] packets) { return helloOf(packets).offersTls13; }
 
 /** The client's key share as group ++ key, empty if it offered no group we know. */
-export i32 helloKeyShareLen(u8[] packet) { return helloOf(packet).keyShare.len(); }
+export i32 helloKeyShareLen(u8[][] packets) { return helloOf(packets).keyShare.len(); }
 
 /** The suite the client offered that we prefer, or 0. */
-export i32 helloSuite(u8[] packet) { return helloOf(packet).suite; }
+export i32 helloSuite(u8[][] packets) { return helloOf(packets).suite; }
 
 // ── The frame reader on its own, for the shapes a real Initial does not contain ──
 

@@ -214,27 +214,29 @@ export string test_a_real_quic_client_completes_a_handshake_with_our_server(Sys 
   t.isTrue(client.ok(), "the client did not start — \{client.error}");
   if (!client.ok()) { sock!.close(); return t.report(); }
 
-  // The server loop: one datagram in, one flight out. It runs for the length of the connect attempt
-  // and then stops, which is all a single handshake needs.
+  // The server loop: Initials in until they hold a whole ClientHello, then one flight out. It runs
+  // for the length of the connect attempt and then stops, which is all a single handshake needs.
+  u8[][] initials = u8[][]();
   bool readOk = false;
   bool answered = false;
   bool connected = false;
   for (i32 i = 0; i < 12 && !connected; i++) {
     Got got = receiveWithin(clock, sock!, 4000);
-    if (got.ok) {
-      if (readable(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), got.bytes)) {
+    if (got.ok && !answered && isInitial(got.bytes)) {
+      initials = withOne(initials, got.bytes);
+      if (readable(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), initials)) {
         readOk = true;
-      }
-      u8[] out = flight(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), got.bytes);
-      if (out.len() > 0) {
-        answered = true;
-        sock!.sendTo(got.peer, got.port, out).wait();
+        u8[] out = flight(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), initials);
+        if (out.len() > 0) {
+          answered = true;
+          sock!.sendTo(got.peer, got.port, out).wait();
+        }
       }
     }
     connected = readIfPresent(fs, "\{id.dir}/connected.json") != "";
   }
 
-  t.isTrue(readOk, "the server did not read the client's Initial");
+  t.isTrue(readOk, "the server did not read the client's ClientHello out of \{initials.len()} Initials");
   t.isTrue(answered, "the server produced no flight");
   t.isTrue(connected,
            "the client did not complete the handshake.\n  the server read the client's Initial: " +
@@ -282,17 +284,22 @@ export string test_and_a_real_client_opens_a_stream_on_it(Sys sys) {
   t.isTrue(client.ok(), "the client did not start — \{client.error}");
   if (!client.ok()) { sock!.close(); return t.report(); }
 
-  u8[] first = u8[]();
+  u8[][] first = u8[][]();
+  bool answered = false;
   string heard = "";
   i32 number = 0;
   string reply = "";
   for (i32 i = 0; i < 60 && reply == ""; i++) {
     Got got = receiveWithin(clock, sock!, 2000);
     if (got.ok) {
-      if (first.len() == 0) {
-        // The client's Initial. Answer it, and remember it: every key on this side derives from the
-        // handshake it started, and `Server.of` is a pure function of that one datagram.
-        first = got.bytes;
+      if (!answered) {
+        // The client's Initials. Gather them until the ClientHello is whole, answer, and remember
+        // them: every key on this side derives from the handshake they started, and
+        // `Server.ofFlight` is a pure function of those datagrams.
+        if (!isInitial(got.bytes)) { continue; }
+        first = withOne(first, got.bytes);
+        if (!readable(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), first)) { continue; }
+        answered = true;
         u8[] out = flight(id.certDer, id.n, id.e, id.d, scalar(), random(), scid(), first);
         if (out.len() > 0) { sock!.sendTo(got.peer, got.port, out).wait(); }
         // HANDSHAKE_DONE, which is what lets a client consider the handshake confirmed.
@@ -327,6 +334,16 @@ export string test_and_a_real_client_opens_a_stream_on_it(Sys sys) {
   sock!.close();
   fs.remove(id.dir, true).wait();
   return t.report();
+}
+
+/** Whether a datagram starts with an Initial: a long header, type 0. */
+bool isInitial(u8[] b) { return b.len() > 0 && (b[0] & 0x80) != 0 && ((b[0] >> 4) & 3) == 0; }
+
+/** `xs` with `x` on the end. */
+u8[][] withOne(u8[][] xs, u8[] x) {
+  u8[][] out = u8[][].filled(xs.len() + 1, x);
+  for (i32 i = 0; i < xs.len(); i++) { out[i] = xs[i]; }
+  return out;
 }
 
 /** `"hex": "…"` out of a flat object. */

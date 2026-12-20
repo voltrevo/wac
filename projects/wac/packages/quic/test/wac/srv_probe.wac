@@ -1,48 +1,51 @@
 // The server side, driven from a test.
+//
+// Each helper takes the client's whole first flight — every Initial it sent before hearing back —
+// because a ClientHello with a post-quantum key share does not fit in one.
 import { Server } from "../../src/server.wac";
 
-/** Whether a datagram was a client Initial this server could read. */
+/** Whether a first flight held a whole ClientHello this server could read. */
 export bool readable(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                     u8[] datagram) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, datagram).ok();
+                     u8[][] datagrams) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, datagrams).ok();
 }
 
 /** The whole answering datagram: an Initial and a Handshake packet, coalesced. */
 export u8[] flight(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                   u8[] datagram) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, datagram).flight();
+                   u8[][] datagrams) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, datagrams).flight();
 }
 
 /** Where the flight gives up: the lengths of each step, so a zero names the step. */
 export i32 shareLen(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                    u8[] datagram) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, datagram).clientShare().len();
+                    u8[][] datagrams) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, datagrams).clientShare().len();
 }
 export i32 sharedLen(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                     u8[] datagram) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, datagram).shared().len();
+                     u8[][] datagrams) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, datagrams).shared().len();
 }
 export i32 messagesLen(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                       u8[] datagram) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, datagram).handshakeMessages().len();
+                       u8[][] datagrams) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, datagrams).handshakeMessages().len();
 }
 
 /** The bytes a client sent on a stream, out of one 1-RTT packet. */
 export u8[] streamBytes(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                        u8[] clientInitial, u8[] packet, i32 streamId) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, clientInitial)
+                        u8[][] clientFlight, u8[] packet, i32 streamId) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, clientFlight)
     .streamBytes(packet, streamId as i64);
 }
 
 /** A 1-RTT packet answering on that stream. */
 export u8[] answer(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                   u8[] clientInitial, i32 streamId, u8[] data, i32 number) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, clientInitial)
+                   u8[][] clientFlight, i32 streamId, u8[] data, i32 number) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, clientFlight)
     .streamPacket(streamId as i64, 0 as i64, data, true, number as i64);
 }
 
 /** HANDSHAKE_DONE, which a client waits for before it considers the handshake confirmed. */
 export u8[] done(u8[] certDer, u8[] n, u8[] e, u8[] d, u8[] scalar, u8[] random, u8[] scid,
-                 u8[] clientInitial, i32 number) {
-  return Server.of(certDer, n, e, d, scalar, random, scid, clientInitial).handshakeDone(number as i64);
+                 u8[][] clientFlight, i32 number) {
+  return Server.ofFlight(certDer, n, e, d, scalar, random, scid, clientFlight).handshakeDone(number as i64);
 }

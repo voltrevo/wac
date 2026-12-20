@@ -1,14 +1,45 @@
 // The Initial keys, one question at a time, so `initial_test.wac` can hand it a packet quinn
 // actually sent. The fixture has to come from a process, which wac cannot reach.
 
-import { InitialKeys, initialKeys, initialSecret, openClientInitial, openServerInitial,
-         sealClientInitial } from "../../src/initial.wac";
+import { InitialKeys, MIN_DATAGRAM, initialKeys, initialSecret, openClientInitial,
+         openServerInitial, sealClientInitial, sealLong } from "../../src/initial.wac";
+import { TYPE_INITIAL } from "../../src/packet.wac";
+import { writeCrypto } from "../../src/frame.wac";
+import { encodedLength } from "../../src/varint.wac";
 
 export u8[] open(u8[] packet, bool greased) { return openClientInitial(packet, greased); }
 
 /** Open a server's Initial, whose keys come from the id the *client* first chose. */
 export u8[] openServer(u8[] packet, u8[] clientDcid, bool greased) {
   return openServerInitial(packet, clientDcid, greased);
+}
+
+/**
+ * A client's first flight of our own: `crypto` cut into as many 1200-byte Initials as it needs,
+ * numbered from 0, each a CRYPTO frame at its offset in the stream.
+ *
+ * One packet when it fits, which is what `seal` builds. A ClientHello with a post-quantum key share
+ * does not, and a single Initial carrying all of it would be a datagram over 1,500 bytes — legal on
+ * loopback and not what any client sends.
+ */
+export u8[][] sealFlight(u8[] dcid, u8[] scid, u8[] crypto) {
+  // Room for the header (at most 1 + 4 + 21 + 21 + 1 + 2 + 4), the tag and the frame's own header,
+  // with some to spare — the exact figure does not matter as long as every packet fits.
+  i32 chunk = 1100;
+  i32 count = (crypto.len() + chunk - 1) / chunk;
+  if (count == 0) { count = 1; }
+  u8[][] out = u8[][].filled(count, u8[]());
+  for (i32 i = 0; i < count; i++) {
+    i32 from = i * chunk;
+    i32 n = crypto.len() - from < chunk ? crypto.len() - from : chunk;
+    u8[] piece = u8[].filled(n, 0);
+    piece.copyFrom(crypto, from, 0, n);
+    u8[] frames = u8[].filled(1 + encodedLength(from as i64) + encodedLength(n as i64) + n, 0);
+    if (writeCrypto(frames, 0, from as i64, piece) == 0) { return u8[][](); }
+    out[i] = sealLong(TYPE_INITIAL(), dcid, scid, frames, i as i64, initialKeys(dcid, false),
+                      MIN_DATAGRAM());
+  }
+  return out;
 }
 
 /** Build a client Initial of our own, carrying `crypto` and protected under `dcid`'s keys. */

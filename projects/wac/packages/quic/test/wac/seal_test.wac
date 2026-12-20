@@ -17,12 +17,13 @@
 import { T } from "../../../wactest/src/assert.wac";
 import { Env, Files, Net, Procs, Sys, Clock } from "std";
 import { decoded } from "../../../codec/src/hex.wac";
-import { closeCodeIn, closeReasonIn, cryptoOf, handshakeType, handshakeTypeIn, kindsIn, streamLen }
-  from "./frame_probe.wac";
+import { closeCodeIn, closeReasonIn, flightHandshakeType, flightPayload, handshakeTypeIn, kindsIn,
+         streamLen } from "./frame_probe.wac";
+import { cryptoStream } from "../../src/frame.wac";
 import { scidOf } from "./packet_probe.wac";
-import { open, openServer, seal } from "./initial_probe.wac";
-import { anInitial } from "./minted.wac";
-import { ask } from "./peer.wac";
+import { open, openServer, sealFlight } from "./initial_probe.wac";
+import { aFirstFlight } from "./minted.wac";
+import { askFlight, askFlightReplies } from "./peer.wac";
 
 /** The frame kinds `kindsIn` reports, as the bits it sets. */
 static i32 HAS_ACK = 4;
@@ -39,11 +40,15 @@ struct Borrowed {
   u8[] scid;
 }
 
+/**
+ * Out of quinn's whole first flight, since the ClientHello may span more than one Initial — and so
+ * it is resealed with `sealFlight`, into as many as it needs.
+ */
 Borrowed aClientHello(T t, Clock clock, Env env, Files fs, Net net, Procs procs, string name) {
-  u8[] packet = anInitial(t, clock, env, fs, net, procs, name);
-  if (packet.len() == 0) { return Borrowed(false, u8[](), u8[]()); }
-  t.eqI32(handshakeType(packet), 1, "the fixture is a ClientHello");
-  return Borrowed(true, cryptoOf(packet), scidOf(packet, false));
+  u8[][] flight = aFirstFlight(t, clock, env, fs, net, procs, name);
+  if (flight.len() == 0) { return Borrowed(false, u8[](), u8[]()); }
+  t.eqI32(flightHandshakeType(flight), 1, "the fixture is a ClientHello");
+  return Borrowed(true, cryptoStream(flightPayload(flight)).data, scidOf(flight[0], false));
 }
 
 export string test_a_sealed_initial_is_1200_bytes_and_opens_with_our_own_reader(Sys sys) {
@@ -55,17 +60,21 @@ export string test_a_sealed_initial_is_1200_bytes_and_opens_with_our_own_reader(
   T t = T.create();
   Borrowed b = aClientHello(t, clock, env, fs, net, procs, "seal-mint1");
   if (!b.ok) { return t.report(); }
-  u8[] packet = seal(dcid(), b.scid, b.hello, 0);
+  u8[][] flight = sealFlight(dcid(), b.scid, b.hello);
+  t.isTrue(flight.len() > 0, "the flight has at least one packet");
 
-  t.eqI32(packet.len(), 1200, "padded to the anti-amplification minimum");
-  t.neI32(packet[0] as i32 & 0x80, 0, "a long header");
-  t.neI32(packet[0] as i32 & 0x40, 0,
-          "with the fixed bit set — a client has negotiated nothing, so there is nothing to grease");
+  for (i32 i = 0; i < flight.len(); i++) {
+    u8[] packet = flight[i];
+    t.eqI32(packet.len(), 1200, "packet \{i} padded to the anti-amplification minimum");
+    t.neI32(packet[0] as i32 & 0x80, 0, "a long header");
+    t.neI32(packet[0] as i32 & 0x40, 0,
+            "with the fixed bit set — a client has negotiated nothing, so there is nothing to grease");
 
-  // Reading back what we wrote is the cheap check, not the real one: both halves share every key, so
-  // agreeing proves they agree and nothing more. It is here to make a failure attributable — when
-  // the server goes silent, this says whether the packet was malformed or merely unacceptable.
-  t.isTrue(open(packet, false).len() > 0, "our own reader opens it");
+    // Reading back what we wrote is the cheap check, not the real one: both halves share every key,
+    // so agreeing proves they agree and nothing more. It is here to make a failure attributable —
+    // when the server goes silent, this says whether the packet was malformed or merely unacceptable.
+    t.isTrue(open(packet, false).len() > 0, "our own reader opens packet \{i}");
+  }
   return t.report();
 }
 
@@ -78,9 +87,20 @@ export string test_a_real_quic_server_accepts_a_packet_we_built(Sys sys) {
   T t = T.create();
   Borrowed b = aClientHello(t, clock, env, fs, net, procs, "seal-mint2");
   if (!b.ok) { return t.report(); }
-  u8[] packet = seal(dcid(), b.scid, b.hello, 0);
+  u8[][] flight = sealFlight(dcid(), b.scid, b.hello);
 
-  u8[] reply = ask(t, clock, env, fs, net, procs, "seal-accept", packet, 5000);
+  // **Possibly more than one reply.** Given a ClientHello in two packets, quinn may acknowledge the
+  // first on its own before the second arrives, so the ServerHello is in whichever reply carries
+  // CRYPTO — the first of them, since a server says nothing else in an Initial.
+  u8[][] replies = askFlightReplies(t, clock, env, fs, net, procs, "seal-accept", flight, 5000, 4);
+  bool acked = false;
+  u8[] reply = u8[]();
+  for (i32 i = 0; i < replies.len(); i++) {
+    u8[] p = openServer(replies[i], dcid(), true);
+    if ((kindsIn(p) & HAS_ACK) != 0) { acked = true; }
+    if (reply.len() == 0 && (kindsIn(p) & HAS_CRYPTO) != 0) { reply = replies[i]; }
+  }
+  if (reply.len() == 0 && replies.len() > 0) { reply = replies[0]; }
   t.isTrue(reply.len() > 0,
            "the server did not answer our Initial. It drops what it cannot open in silence, so " +
            "this is the AEAD, the nonce, the header protection, the length field or the padding — " +
@@ -102,7 +122,7 @@ export string test_a_real_quic_server_accepts_a_packet_we_built(Sys sys) {
   if (payload.len() == 0) { return t.report(); }
 
   i32 kinds = kindsIn(payload);
-  t.neI32(kinds & HAS_ACK, 0, "it acknowledges the packet we sent");
+  t.isTrue(acked, "it acknowledges what we sent");
   t.neI32(kinds & HAS_CRYPTO, 0, "and carries handshake bytes");
   t.eqI32(kinds & HAS_CLOSE, 0, "and is not a refusal");
 
@@ -126,11 +146,16 @@ export string test_a_source_id_the_borrowed_clienthello_does_not_name_is_refused
   Borrowed b = aClientHello(t, clock, env, fs, net, procs, "seal-mint3");
   if (!b.ok) { return t.report(); }
   // Ours, not quinn's. Everything else about the packet is what the test above sends.
-  u8[] packet = seal(dcid(), decoded("11223344"), b.hello, 0);
+  u8[][] flight = sealFlight(dcid(), decoded("11223344"), b.hello);
 
-  u8[] reply = ask(t, clock, env, fs, net, procs, "seal-refuse", packet, 5000);
-  t.isTrue(reply.len() > 0, "the server did not answer at all, so nothing was validated");
-  if (reply.len() == 0) { return t.report(); }
+  // The refusal is the reply that closes, which need not be the first: see the test above.
+  u8[][] replies = askFlightReplies(t, clock, env, fs, net, procs, "seal-refuse", flight, 2000, 4);
+  t.isTrue(replies.len() > 0, "the server did not answer at all, so nothing was validated");
+  if (replies.len() == 0) { return t.report(); }
+  u8[] reply = replies[replies.len() - 1];
+  for (i32 i = replies.len() - 1; i >= 0; i--) {
+    if ((kindsIn(openServer(replies[i], dcid(), true)) & HAS_CLOSE) != 0) { reply = replies[i]; }
+  }
 
   u8[] payload = openServer(reply, dcid(), true);
   t.isTrue(payload.len() > 0, "the refusal is itself a protected Initial, and it opens");
@@ -153,16 +178,22 @@ export string test_a_packet_that_fails_authentication_gets_silence(Sys sys) {
   T t = T.create();
   Borrowed b = aClientHello(t, clock, env, fs, net, procs, "seal-mint4");
   if (!b.ok) { return t.report(); }
-  u8[] packet = seal(dcid(), b.scid, b.hello, 0);
+  u8[][] flight = sealFlight(dcid(), b.scid, b.hello);
 
-  // One bit of the authentication tag. Everything else — header, length, padding, connection ids —
-  // is exactly the packet the server answered above, so a reply here would mean the oracle reads
-  // something other than the AEAD and the acceptance test proves less than it claims.
-  u8[] tampered = u8[].filled(packet.len(), 0);
-  tampered.copyFrom(packet, 0, 0, packet.len());
-  tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 0x01;
+  // One bit of each packet's authentication tag. Everything else — header, length, padding,
+  // connection ids — is exactly the flight the server answered above, so a reply here would mean the
+  // oracle reads something other than the AEAD and the acceptance test proves less than it claims.
+  // Every packet, because a server holding one good packet of a split ClientHello may acknowledge it.
+  u8[][] tampered = u8[][].filled(flight.len(), u8[]());
+  for (i32 i = 0; i < flight.len(); i++) {
+    u8[] packet = flight[i];
+    u8[] bad = u8[].filled(packet.len(), 0);
+    bad.copyFrom(packet, 0, 0, packet.len());
+    bad[bad.len() - 1] = bad[bad.len() - 1] ^ 0x01;
+    tampered[i] = bad;
+  }
 
-  t.eqI32(ask(t, clock, env, fs, net, procs, "seal-silence", tampered, 2000).len(), 0,
+  t.eqI32(askFlight(t, clock, env, fs, net, procs, "seal-silence", tampered, 2000).len(), 0,
           "a packet that fails authentication is answered with nothing at all");
   return t.report();
 }
