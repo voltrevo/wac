@@ -1,0 +1,23 @@
+// expect: f() = 211
+// why: a closure that initialises a local keeps its iteration's locals, to read and to write, in a loop that
+//      suspends — as a closure passed straight to a call does
+// from: voltrevo/wac#59
+import { Vec } from "core";
+async i32 two() { return 2; }
+async i32 run() {
+  Vec<fn<void()>> up = Vec.create();
+  Vec<fn<i32()>> read = Vec.create();
+  i32 n = await two();
+  for (i32 x = 0; x < n; x++) {
+    i32 at = x * 10;
+    i32 was = 0;
+    fn<void()> bump = () => { was++; };
+    fn<i32()> get = () => at + was;
+    up.push(() => { bump(); });
+    read.push(() => get());
+    await two();
+  }
+  up.get(0)(); up.get(0)(); up.get(1)();
+  return read.get(0)() * 100 + read.get(1)();
+}
+export i32 f() { return run().wait()!; }

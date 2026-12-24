@@ -163,12 +163,12 @@ struct CopyMode {
   /** Set by `subBody` for the one statement it is about to copy, which it can put declarations before. */
   bool atBody;
   /**
-   * **A lambda made in the machine reads each hoisted cell through a local of its own** — `issues/lang/0386a`.
+   * **A lambda made in the machine reads and writes each hoisted cell through a local of its own** — `issues/lang/0386a`.
    *
    * A hoisted local is one variable of the whole function, so a lambda capturing it captured that
    * variable, and every lambda made in a loop saw the last iteration's value. Outside a machine each
    * declaration is a new local (spec case 0583). So inside a lambda (`lamDepth` > 0) a hoisted name
-   * is read through `capTo`, a local declared before the statement holding the cell as it is when
+   * is reached through `capTo` (`lambdaCell`), a local declared before the statement holding the cell as it is when
    * the lambda is made (`capPre`, moved to `pre` when the lambda is done), and every declaration of a
    * name in `captured` (as `|name|`) makes a new cell rather than writing into the old one —
    * `decls`, rewritten once the whole body has been copied and the captures are known.
@@ -653,6 +653,23 @@ Expr[] subExprs(Ctx c, Expr[] es) {
   return out;
 }
 
+/**
+ * The local a lambda reaches the hoisted name `tok` through, to read it or to write it, declared on its
+ * first use (`CopyMode.lamDepth`) — or -1 outside a lambda, and where no declaration can go before it.
+ */
+i32 lambdaCell(Ctx c, i32 tok, i32 line) {
+  if (c.copy.lamDepth == 0 || !c.copy.capOn) { return 0 - 1; }
+  string nm = synthTextAt(c.src, c.lexed, tok);
+  i32 to = c.copy.capOf(nm);
+  if (to < 0) {
+    i32 k = c.copy.next[0];
+    c.copy.next[0] = k + 1;
+    to = tAw(c, k);
+    c.copy.cap(nm, to, Stmt(StmtKind.Var(typeofTy(c, eId(c, tok)), to, eId(c, tok), false), line, freshCol(c)));
+  }
+  return to;
+}
+
 /** `e` with every hoisted name replaced by its cell. Descends into lambdas: they capture the array. */
 Expr subExpr(Ctx c, Expr e) {
   match (e.kind) {
@@ -664,17 +681,8 @@ Expr subExpr(Ctx c, Expr e) {
     Ident(tok): {
       if (renamesTok(c, tok)) { return Expr(ExprKind.Ident(c.copy.renTo), e.line, e.col); }
       if (!isHoisted(c, tok)) { return e; }
-      if (c.copy.lamDepth > 0 && c.copy.capOn) {
-        string nm = synthTextAt(c.src, c.lexed, tok);
-        i32 to = c.copy.capOf(nm);
-        if (to < 0) {
-          i32 k = c.copy.next[0];
-          c.copy.next[0] = k + 1;
-          to = tAw(c, k);
-          c.copy.cap(nm, to, Stmt(StmtKind.Var(typeofTy(c, eId(c, tok)), to, eId(c, tok), false), e.line, freshCol(c)));
-        }
-        return eIx(c, eId(c, to), eInt(c, 0));
-      }
+      i32 to = lambdaCell(c, tok, e.line);
+      if (to >= 0) { return eIx(c, eId(c, to), eInt(c, 0)); }
       return eIx(c, e, eInt(c, 0));
     }
     Await(operand): {
@@ -817,6 +825,11 @@ Lvalue subLv(Ctx c, Lvalue lv) {
     LIdent(tok): {
       if (renamesTok(c, tok)) { return Lvalue(LvalueKind.LIdent(c.copy.renTo), lv.line, lv.col); }
       if (!isHoisted(c, tok)) { return lv; }
+      // A write in a lambda goes where its reads do: to the cell the lambda was made with.
+      i32 to = lambdaCell(c, tok, lv.line);
+      if (to >= 0) {
+        return Lvalue(LvalueKind.LIndex(Lvalue(LvalueKind.LIdent(to), lv.line, lv.col), eInt(c, 0)), lv.line, lv.col);
+      }
       return Lvalue(LvalueKind.LIndex(lv, eInt(c, 0)), lv.line, lv.col);
     }
     LField(base, nameTok): {
@@ -1225,11 +1238,11 @@ i32 lowerSeq(Bld b, Stmt[] body, i32 next) {
       i32 j = i;
       while (j >= 0 && !awaitInStmt(body[j])) { j = j - 1; }
       i32 count = i - j;
-      Stmt[] run = Stmt[].filled(count, sRet(b.c, null));
+      Stmt[] run = Stmt[]();
       i32 brkTo = b.depth > 0 ? b.brk[b.depth - 1] : 0 - 1;
       i32 contTo = b.depth > 0 ? b.cont[b.depth - 1] : 0 - 1;
       for (i32 k = 0; k < count; k++) {
-        run[k] = flatStmt(b.c, body[j + 1 + k], brkTo, contTo);
+        run = lowJoin(b.c, run, flatStmt(b.c, body[j + 1 + k], brkTo, contTo));
       }
       i32 e = lowAlloc(b);
       lowPut(b, e, lowJoin(b.c, run, gotoS(b.c, entry)));
@@ -1248,14 +1261,24 @@ i32 lowerSeq(Bld b, Stmt[] body, i32 next) {
  * body left in force each time it suspends and restores it on resume, so a plain write is the whole
  * of it. The end of the *function* is restored by `__wacMachine.run`. A `schedule` in a nested block
  * that holds no suspension is left alone, and restores where that block ends as everywhere else.
+ *
+ * **What the copy declared goes ahead of it in the state**, as in `subBody`. A state is a list, and a
+ * declaration in it is a write into a cell by now, so there is always somewhere to put one: a lambda
+ * that is a local's own initialiser, `fn<i32()> get = () => x;`, reads and writes this pass's `x`.
  */
-Stmt flatStmt(Ctx c, Stmt s, i32 brkTo, i32 contTo) {
+Stmt[] flatStmt(Ctx c, Stmt s, i32 brkTo, i32 contTo) {
+  i32 mark = c.copy.preN;
+  Stmt one = s;
   match (s.kind) {
     Schedule(target): {
-      return sExpr(c, eCallFn(c, tTargetSet(c), Expr[].filled(1, subExpr(c, target))));
+      one = sExpr(c, eCallFn(c, tTargetSet(c), Expr[].filled(1, subExpr(c, target))));
     }
-    default: { return subStmt(c, s, false, brkTo, contTo); }
+    default: {
+      c.copy.atBody = true;
+      one = subStmt(c, s, false, brkTo, contTo);
+    }
   }
+  return lowJoin(c, takePre(c, mark), Stmt[].filled(1, one));
 }
 
 /**
@@ -1424,8 +1447,7 @@ i32 lowerOne(Bld b, Stmt s, i32 next) {
       hd[1] = sBlock(c, gotoS(c, next));
       lowPut(b, head, hd);
       i32 entry = lowAlloc(b);
-      Stmt[] pre = (init is null) ? Stmt[]()
-                                  : Stmt[].filled(1, subStmt(c, init!, false, 0 - 1, 0 - 1));
+      Stmt[] pre = (init is null) ? Stmt[]() : flatStmt(c, init!, 0 - 1, 0 - 1);
       lowPut(b, entry, lowJoin(c, pre, gotoS(c, head)));
       return entry;
     }

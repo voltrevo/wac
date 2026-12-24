@@ -1,0 +1,19 @@
+// expect: f() = 21
+// why: one closure of an `async` function's loop calling another that writes: both keep that iteration's local
+// from: voltrevo/wac#59
+import { Vec } from "core";
+async i32 two() { return 2; }
+async i32 run() {
+  Vec<fn<void()>> up = Vec.create();
+  Vec<fn<i32()>> read = Vec.create();
+  i32 n = await two();
+  for (i32 x = 0; x < n; x++) {
+    i32 was = 0;
+    fn<void(i32)> set = (i32 v) => { was = v; };
+    up.push(() => { set(was + 1); });
+    read.push(() => was);
+  }
+  up.get(0)(); up.get(0)(); up.get(1)();
+  return read.get(0)() * 10 + read.get(1)();
+}
+export i32 f() { return run().wait()!; }
