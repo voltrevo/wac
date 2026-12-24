@@ -1,0 +1,15 @@
+// expect: f() = 1238
+// why: around its own `i`, a lambda of an `async` function still reads and writes the function's
+// from: voltrevo/wac#44
+async i32 run() {
+  i32 i = 6;
+  fn<i32()> g = () => {
+    i++;
+    i32 n = 0;
+    for (i32 i = 1; i < 4; i++) { n = n * 10 + i; if (n > 999) { return 0; } }
+    i++;
+    return n;
+  };
+  return g() * 10 + i;
+}
+export i32 f() { return run().wait()!; }

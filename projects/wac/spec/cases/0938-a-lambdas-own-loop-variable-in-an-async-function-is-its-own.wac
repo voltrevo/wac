@@ -1,0 +1,13 @@
+// expect: f() = 5533
+// why: a `for` in a lambda of an `async` function declares its own variable, whatever the function has called by that
+//      name — a loop variable gone by, a local still in scope, a parameter — and leaves the outer one alone
+// from: voltrevo/wac#44
+async i32 run(i32 p) {
+  for (i32 i = 0; i < 3; i++) { }
+  fn<i32()> gone = () => { i32 n = 0; for (i32 i = 0; i < 5; i++) { n++; if (n > 8) { return 9; } } return n; };
+  i32 k = 3;
+  fn<i32()> live = () => { i32 n = 0; for (i32 k = 0; k < 5; k++) { n++; if (n > 8) { return 9; } } return n; };
+  fn<i32()> param = () => { i32 n = 0; for (i32 p = 0; p < 3; p++) { n++; if (n > 8) { return 9; } } return n; };
+  return gone() * 1000 + live() * 100 + param() * 10 + k + p - 7;
+}
+export i32 f() { return run(7).wait()!; }

@@ -1,0 +1,11 @@
+// expect: f() = 656
+// why: `(i32 a, i32 b) = e;` in a lambda of an `async` function declares the lambda's own locals, nested groups too
+// from: voltrevo/wac#44
+async i32 run() {
+  i32 a = 2;
+  i32 b = 4;
+  fn<i32()> g = () => { ((i32 a, i32 b), i32 c) = ((1, 2), 3); a += b; return a + c; };
+  fn<i32()> h = () => a + b - 1;
+  return g() * 100 + h() * 10 + a + b;
+}
+export i32 f() { return run().wait()!; }
