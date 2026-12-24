@@ -1,0 +1,9 @@
+// expect: f() = 67
+// why: a `static_for`'s variable is a static in each copy of its body, not the `async` function's local of that name
+// from: voltrevo/wac#44
+async i32 run() {
+  i32 i = 7;
+  fn<i32()> g = () => { i32 n = 0; static_for (i32 i = 1; i < 4; i++) { n += i; } return n; };
+  return g() * 10 + i;
+}
+export i32 f() { return run().wait()!; }

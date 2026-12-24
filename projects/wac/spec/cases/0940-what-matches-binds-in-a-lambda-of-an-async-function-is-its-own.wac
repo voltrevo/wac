@@ -1,0 +1,15 @@
+// expect: f() = 33335
+// why: a name `matches` binds is in scope on the right of `&&`, in the first arm of `?:`, and in a `for`'s update and
+//      body, and there a lambda reads it rather than the `async` function's local of that name
+// from: voltrevo/wac#44
+enum Opt { Some(i32 v), None }
+async i32 run() {
+  i32 v = 5;
+  Opt o = Opt.Some(3);
+  fn<i32()> and = () => { if (Some(v) matches o && v < 4) { return v; } return 9; };
+  fn<i32()> tern = () => Some(v) matches o ? v : 9;
+  fn<i32()> each = () => { i32 n = 0; for (i32 k = 0; Some(v) matches o && k < v; k += v) { n += v; } return n; };
+  fn<i32()> loop = () => { i32 n = 0; while (Some(v) matches o && n < v) { n += v; } return n; };
+  return and() * 10000 + tern() * 1000 + each() * 100 + loop() * 10 + v;
+}
+export i32 f() { return run().wait()!; }

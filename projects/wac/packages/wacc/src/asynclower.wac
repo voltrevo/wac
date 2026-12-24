@@ -258,13 +258,34 @@ struct CopyMode {
   }
 }
 
-/** Shadow the names a condition's `matches` bind, for the block it guards; answers the mark to restore. */
+/**
+ * Shadow the names a condition's `matches` bind, for what only runs when it holds, and in a lambda stop renaming
+ * one of them; answers the mark to restore. The caller restores `renFrom` too.
+ */
 i32 shadowCond(Ctx c, Expr cond) {
   i32[] bound = i32[].filled(32, 0);
-  i32 n = condBindings(cond, bound, 0);
+  i32 n = condBindings(c, cond, bound, 0);
   i32[] toks = i32[].filled(n, 0);
   for (i32 i = 0; i < n; i++) { toks[i] = bound[i]; }
+  if (c.copy.lamDepth > 0) { shadowStartAny(c, toks); }
   return shadowToks(c, toks);
+}
+
+/**
+ * `e`, copied where `cond` has held — the right of its `&&`, a `?:`'s first arm: what its `matches` bind is in scope.
+ *
+ * **In a lambda only.** In the machine's own body the binding would sit in the step function beside the cell of its
+ * name, which that function captures, and the emitter cannot tell the two apart: it needs a name of its own there, as
+ * `uniqueLocals` gives a `match` arm's.
+ */
+Expr subGuarded(Ctx c, Expr cond, Expr e) {
+  if (c.copy.lamDepth == 0) { return subExpr(c, e); }
+  string ren = c.copy.renFrom;
+  i32 mark = shadowCond(c, cond);
+  Expr out = subExpr(c, e);
+  c.copy.shadowN = mark;
+  c.copy.renFrom = ren;
+  return out;
 }
 
 /** Shadow each of `toks` for the scope about to be copied, answering the mark to restore. */
@@ -707,7 +728,9 @@ Expr subExpr(Ctx c, Expr e) {
       return Expr(ExprKind.Unary(op, subExpr(c, operand)), e.line, e.col);
     }
     Binary(op, left, right): {
-      return Expr(ExprKind.Binary(op, subExpr(c, left), subExpr(c, right)), e.line, e.col);
+      Expr l = subExpr(c, left);
+      Expr rt = isAndAnd(c, op) ? subGuarded(c, left, right) : subExpr(c, right);
+      return Expr(ExprKind.Binary(op, l, rt), e.line, e.col);
     }
     Cast(op, operand, target): {
       return Expr(ExprKind.Cast(op, subExpr(c, operand), subTy(c, target)), e.line, e.col);
@@ -719,8 +742,8 @@ Expr subExpr(Ctx c, Expr e) {
     }
     Matches(pat, subject): { return Expr(ExprKind.Matches(pat, subExpr(c, subject)), e.line, e.col); }
     Ternary(cond, then, els): {
-      return Expr(ExprKind.Ternary(subExpr(c, cond), subExpr(c, then), subExpr(c, els)),
-                  e.line, e.col);
+      Expr cnd = subExpr(c, cond);
+      return Expr(ExprKind.Ternary(cnd, subGuarded(c, cond, then), subExpr(c, els)), e.line, e.col);
     }
     Call(callee, args, typeArgs): {
       return Expr(ExprKind.Call(subExpr(c, callee), subExprs(c, args), typeArgs), e.line, e.col);
@@ -873,15 +896,7 @@ Stmt[] subBody(Ctx c, Stmt[] body, bool inLambda, i32 brkTo, i32 contTo) {
     }
     out[n] = one;
     n = n + 1;
-    // A declaration of the name being renamed starts a new local: past it, the name is that one's.
-    if (ren != "" && declaresName(c, body[i], ren)) { c.copy.renFrom = ""; }
-    // A lambda's own local is not the machine's cell of that name, from its declaration on.
-    if (inLambda) {
-      match (body[i].kind) {
-        Var(vt, vtok, vinit, vconst): { c.copy.push(synthTextAt(c.src, c.lexed, vtok)); }
-        default: { }
-      }
-    }
+    shadowDecl(c, body[i], inLambda);
   }
   c.copy.shadowN = mark;
   c.copy.renFrom = ren;
@@ -923,12 +938,30 @@ bool mentions(Rz z, Stmt[] body, string name, i32 any) {
   return z.c.copy.renHits != before;
 }
 
-/** Whether `s` declares a local called `name` — the end of an outer one's reach in this block. */
-bool declaresName(Ctx c, Stmt s, string name) {
+/**
+ * What `s` declares, in scope for the statements copied after it — the rest of its block, or a `for`'s
+ * condition, update and body. A declaration of the name being renamed starts a new local: past it, the name is
+ * that one's. And a lambda's own local is not the machine's cell of that name, from its declaration on.
+ */
+void shadowDecl(Ctx c, Stmt s, bool inLambda) {
   match (s.kind) {
-    Var(type, nameTok, init, isConst): { return synthTextAt(c.src, c.lexed, nameTok) == name; }
-    default: { return false; }
+    Var(type, nameTok, init, isConst): {
+      shadowStart(c, nameTok);
+      if (inLambda) { shadowToks(c, i32[].filled(1, nameTok)); }
+    }
+    // Only ever a lambda's: the machine's own are split into `Var`s (`splitDestructure`).
+    Destructure(whole, pattern, init): { shadowPattern(c, pattern); }
+    default: { }
   }
+}
+
+/** `shadowDecl` for every name of a destructuring pattern, nested groups included. */
+void shadowPattern(Ctx c, TupleBinding b) {
+  if (b.nameTok >= 0) {
+    shadowStart(c, b.nameTok);
+    shadowToks(c, i32[].filled(1, b.nameTok));
+  }
+  for (i32 i = 0; i < b.kids.len(); i++) { shadowPattern(c, b.kids[i]); }
 }
 
 Stmt subStmt(Ctx c, Stmt s, bool inLambda, i32 brkTo, i32 contTo) {
@@ -975,8 +1008,14 @@ Stmt subStmtIn(Ctx c, Stmt s, bool inLambda, i32 brkTo, i32 contTo) {
     StaticTrap(message): { return s; }
     StaticLocal(type, nameTok, init): { return s; }
     StaticFor(init, cond, update, body): {
-      return Stmt(StmtKind.StaticFor(init, cond, update, subBody(c, body, inLambda, brkTo, contTo)),
-                  s.line, s.col);
+      // Its variable is a static in each copy of the body, never a cell.
+      string ren = c.copy.renFrom;
+      i32 mark = c.copy.shadowN;
+      if (init is not null) { shadowDecl(c, init!, true); }
+      Stmt[] fb = subBody(c, body, inLambda, brkTo, contTo);
+      c.copy.shadowN = mark;
+      c.copy.renFrom = ren;
+      return Stmt(StmtKind.StaticFor(init, cond, update, fb), s.line, s.col);
     }
     // **A declaration of a hoisted local becomes an assignment to its cell**, because the cell was
     // declared in the enclosing function. Nothing else could work: a second declaration inside the
@@ -1035,9 +1074,11 @@ Stmt subStmtIn(Ctx c, Stmt s, bool inLambda, i32 brkTo, i32 contTo) {
     }
     If(cond, then, els): {
       Expr cnd = subExpr(c, cond);
+      string ren = c.copy.renFrom;
       i32 mark = shadowCond(c, cond);
       Stmt[] tb = subBody(c, then, inLambda, brkTo, contTo);
       c.copy.shadowN = mark;
+      c.copy.renFrom = ren;
       return Stmt(StmtKind.If(cnd, tb, subBody(c, els, inLambda, brkTo, contTo)), s.line, s.col);
     }
     While(cond, body): {
@@ -1046,9 +1087,11 @@ Stmt subStmtIn(Ctx c, Stmt s, bool inLambda, i32 brkTo, i32 contTo) {
       c.copy.noPre = true;
       Expr cnd = subExpr(c, cond);
       c.copy.noPre = np;
+      string ren = c.copy.renFrom;
       i32 mark = shadowCond(c, cond);
       Stmt[] wb = subBody(c, body, inLambda, 0 - 1, 0 - 1);
       c.copy.shadowN = mark;
+      c.copy.renFrom = ren;
       return Stmt(StmtKind.While(cnd, wb), s.line, s.col);
     }
     Destructure(whole, pattern, init): {
@@ -1072,13 +1115,16 @@ Stmt subStmtIn(Ctx c, Stmt s, bool inLambda, i32 brkTo, i32 contTo) {
       bool np = c.copy.noPre;
       c.copy.noPre = true;
       Stmt? i2 = (init is null) ? null : subStmt(c, init!, inLambda, 0 - 1, 0 - 1);
-      // A loop variable of the renamed name is a new local for the rest of the loop.
+      // The loop variable is in scope for the rest of the loop, and what the condition binds for the update and body.
       string ren = c.copy.renFrom;
-      if (init is not null && ren != "" && declaresName(c, init!, ren)) { c.copy.renFrom = ""; }
+      i32 mark = c.copy.shadowN;
+      if (init is not null) { shadowDecl(c, init!, inLambda); }
       Expr? c2 = (cond is null) ? null : subExpr(c, cond!);
+      if (cond is not null && c.copy.lamDepth > 0) { shadowCond(c, cond!); }
       Stmt? u2 = (update is null) ? null : subStmt(c, update!, inLambda, 0 - 1, 0 - 1);
       c.copy.noPre = np;
       Stmt[] fb = subBody(c, body, inLambda, 0 - 1, 0 - 1);
+      c.copy.shadowN = mark;
       c.copy.renFrom = ren;
       return Stmt(StmtKind.For(i2, c2, u2, fb), s.line, s.col);
     }
@@ -1510,7 +1556,7 @@ i32 lowerOne(Bld b, Stmt s, i32 next) {
  */
 i32 condCopies(Ctx c, Expr cond, Stmt[] body) {
   i32[] bound = i32[].filled(32, 0);
-  i32 nb = condBindings(cond, bound, 0);
+  i32 nb = condBindings(c, cond, bound, 0);
   i32 k = 0;
   while (k < body.len()) {
     bool copy = false;
@@ -1531,8 +1577,11 @@ i32 condCopies(Ctx c, Expr cond, Stmt[] body) {
   return k;
 }
 
+/** Whether the operator token `op` is `&&` — the only one whose `matches` bind anything past themselves. */
+bool isAndAnd(Ctx c, i32 op) { return c.lexed.tokens[op * tokenStride()] == kAndAnd(); }
+
 /** The names `cond`'s `matches` patterns bind, through `&&`, into `out` from `n`. */
-i32 condBindings(Expr cond, i32[] out, i32 n) {
+i32 condBindings(Ctx c, Expr cond, i32[] out, i32 n) {
   match (cond.kind) {
     Matches(pat, subject): {
       i32 k = n;
@@ -1543,7 +1592,9 @@ i32 condBindings(Expr cond, i32[] out, i32 n) {
       }
       return k;
     }
-    Binary(op, left, right): { return condBindings(right, out, condBindings(left, out, n)); }
+    Binary(op, left, right): {
+      return isAndAnd(c, op) ? condBindings(c, right, out, condBindings(c, left, out, n)) : n;
+    }
     default: { return n; }
   }
 }
