@@ -1,0 +1,16 @@
+// expect: f() = 11111
+// why: `==` and `!=` on two bools compare bools, whatever literals the comparisons that made them hold — they were
+//      compared as `f64`s, or as `i64`s for a literal wider than an `i32`, and the module would not load
+bool left(f64 x, bool b) { return (x > 0.5) == b; }
+bool right(f32 x, bool b) { return b != (x > 0.5); }
+bool both(f64 x, f64 y) { return (x > 0.5) == (y > 0.5 && x < 9.5); }
+bool wide(i64 n, bool b) { return (n > 4294967296) == b; }
+bool arms(u64 n, bool b) { return (b ? n > 4294967296 : true) != b; }
+i32 digit(bool yes, bool no) { return yes && !no ? 1 : 0; }
+export i32 f() {
+  return digit(left(1.0, true), left(1.0, false)) * 10000
+       + digit(right(1.0, false), right(1.0, true)) * 1000
+       + digit(both(1.0, 1.0), both(1.0, 0.0)) * 100
+       + digit(wide(4294967297, true), wide(1, true)) * 10
+       + digit(arms(1, true), arms(4294967297, true));
+}

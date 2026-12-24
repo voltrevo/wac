@@ -11881,7 +11881,10 @@ void emitExprAt(B fb, u8[] src, Lexed lexed, Env env, Expr e, string want) {
       // an opinion. Arithmetic keeps taking the slot's type, which is what makes `f32 x = 1.0 * 2.0`
       // an `f32` multiply: an earlier attempt at this rule in `operandType` applied it to both and
       // broke twelve corpus files. `issues/lang/0117`.
-      if (isComparisonOp(k) && (ot == "" || ot == "bool")) {
+      //
+      // **Not when the operands are themselves `bool`s**, which is a type and not a missing one: the literals
+      // in `(x > 0.5) == flag` belong to the `>`, and reading them here compared two `bool`s as `f64`s.
+      if (isComparisonOp(k) && ot0 != "bool" && (ot == "" || ot == "bool")) {
         // **And `i32` is only right while the literals fit one.** `(-9223372036854775807 - 1) < 0`
         // compared two constants truncated to 32 bits and answered false; both sides land on
         // `0x00000000`, so `>= 4294967296` held as well. `issues/lang/0306b`.
