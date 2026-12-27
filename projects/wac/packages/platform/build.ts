@@ -267,7 +267,8 @@ export async function appKeyParts(
     const dir = decodeURIComponent(new URL("./host/", import.meta.url).pathname);
     const names: string[] = [];
     for await (const e of Deno.readDir(dir)) {
-      if (e.isFile && e.name.endsWith(".ts")) names.push(e.name);
+      // `.js` too: `nodeNet.js` is every networked Node build's sockets, and a change to it was served the build before.
+      if (e.isFile && /\.[jt]s$/.test(e.name)) names.push(e.name);
     }
     names.sort();
     host = [];

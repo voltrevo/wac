@@ -1,0 +1,32 @@
+// Two small sends for everything it hears, on one connection — `node_net_test.wac`'s question about when they go out.
+//
+//   smallsends_probe
+//
+// The second send is what is being asked about: by then the first is on its way and nobody has acknowledged it.
+
+import { Listener, Socket, Sys } from "std";
+import { Read } from "core";
+
+export async i32 main(Sys sys) {
+  auto bound = await sys.net().listen("127.0.0.1", 0);
+  if (bound.isErr()) { sys.stderr().line("cannot listen: \{bound.err()!}"); return 1; }
+  Listener listener = bound.unwrap();
+  sys.stdout().line("smallsends: listening on \{listener.port}");
+  auto accepted = await listener.accept();
+  if (accepted.isErr()) { return 1; }
+  Socket peer = accepted.unwrap();
+  while (true) {
+    auto got = await peer.recv();
+    if (got.isErr()) { break; }
+    bool more = false;
+    match (got.unwrap()) {
+      Data(bytes): { more = true; }
+      default: { }
+    }
+    if (!more) { break; }
+    if ((await peer.send("a".toBytes())).isErr() || (await peer.send("b".toBytes())).isErr()) { break; }
+  }
+  peer.close();
+  listener.close();
+  return 0;
+}
