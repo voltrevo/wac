@@ -272,7 +272,14 @@ export async function runLauncherNode(
     },
     createFile: async (path: string, append = false) => {
       const h = await fs.open(path, append ? "a" : "w");
-      return { write: async (b: Uint8Array) => { await h.write(b); }, close: () => h.close() };
+      return {
+        write: async (b: Uint8Array): Promise<void> => {
+          // A disk with a little room left takes a part and says how much; its error comes with the next write.
+          let put = 0;
+          while (put < b.length) put += (await h.write(b, put, b.length - put)).bytesWritten;
+        },
+        close: () => h.close(),
+      };
     },
     openRandom: async (path: string, write: boolean) => {
       // "r+" needs the file to exist; making it first, without emptying it, is what "created if absent" asks.
