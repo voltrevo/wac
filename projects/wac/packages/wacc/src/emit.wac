@@ -3932,6 +3932,10 @@ void collectArrayTypes(Env env, u8[] src, Lexed lexed, Stmt[] body) {
       TupleAssign(targets, rhs): {
         string crt = typeOfE(src, lexed, env, rhs);
         if (crt != "") { registerNamed(env, crt); }
+        // The tuple is built as its targets' types say, which a literal's own members need not spell:
+        // `(p, n) = (P(4), 2)` with `P? p` and `u8 n`.
+        string cat = tupleAssignTypeE(src, lexed, env, targets);
+        if (cat != "") { registerNamed(env, cat); }
         collectArrayTypesOfExpr(env, src, lexed, rhs);
       }
       Block(inner): { collectArrayTypes(env, src, lexed, inner); }
@@ -13580,7 +13584,12 @@ string tupleAssignTypeE(u8[] src, Lexed lexed, Env env, Lvalue[] targets) {
   return tupleName(ms);
 }
 
-/** `(a, b) = e;` — `e` held once, then each member stored to its local in order (`§wac-tuple-assign-vmhww2b`). */
+/**
+ * `(a, b) = e;` — `e` held once, then each member stored to its local in order (`§wac-tuple-assign-vmhww2b`).
+ *
+ * **Each store is wherever the local lives**, as it is for `a = e`: a name a lambda captured is a cell, in the function
+ * and in the lambda both, and a local of an `async` function is written `a[0]` by the time it is here.
+ */
 void emitTupleAssign(B fb, u8[] src, Lexed lexed, Env env, Lvalue[] targets, Expr rhs, i32 line, i32 col) {
   string tt = tupleAssignTypeE(src, lexed, env, targets);
   if (!isTupleName(tt)) { env.declineFor("a tuple assignment to a target of no type this emitter knows"); return; }
@@ -13592,15 +13601,41 @@ void emitTupleAssign(B fb, u8[] src, Lexed lexed, Env env, Lvalue[] targets, Exp
   for (i32 i = 0; i < targets.len(); i++) {
     match (peelLv(targets[i]).kind) {
       LIdent(tok): {
-        i32 at = env.localAt(tokenTextOf(src, lexed, tok));
-        if (at < 0) { env.declineFor("a tuple assignment to a name that is not a local"); return; }
-        fb.byte(32); fb.u32leb(held);
-        fb.byte(251); fb.u32leb(2); fb.u32leb(ti); fb.u32leb(i);   // struct.get
-        fb.byte(33); fb.u32leb(at);
+        string nm = tokenTextOf(src, lexed, tok);
+        i32 cap = env.captureAt(env.emittingLambda, nm);
+        i32 at = cap >= 0 ? 0 - 1 : env.localAt(nm);
+        if (cap < 0 && at < 0) { env.declineFor("a tuple assignment to a name that is not a local"); return; }
+        bool cell = cap >= 0 || env.localIsCell(at);
+        if (cap >= 0) {
+          fb.byte(32); fb.u32leb(0);                               // the capture record, and its cell
+          fb.byte(251); fb.u32leb(2); fb.u32leb(env.structType(captureStructName(env.emittingLambda))); fb.u32leb(cap);
+        } else if (cell) {
+          fb.byte(32); fb.u32leb(at);
+        }
+        emitTupleMember(fb, held, ti, i);
+        if (cell) {
+          string ct = cap >= 0 ? env.capTypes[env.emittingLambda][cap] : env.localTypes[at];
+          fb.byte(251); fb.u32leb(5); fb.u32leb(env.structType(cellStructName(ct))); fb.u32leb(0);   // struct.set
+        } else {
+          fb.byte(33); fb.u32leb(at);
+        }
+      }
+      LIndex(base, index): {
+        string bt = typeOfLv(src, lexed, env, base);
+        emitLvalue(fb, src, lexed, env, base);
+        emitAt(fb, src, lexed, env, index, "i32");
+        emitTupleMember(fb, held, ti, i);
+        fb.byte(251); fb.u32leb(14); fb.u32leb(env.arrayType(bt));   // array.set
       }
       default: { env.declineFor("a tuple assignment to something other than a local"); return; }
     }
   }
+}
+
+/** Member `i` of the tuple held in local `held`, whose struct type is `ti`. */
+void emitTupleMember(B fb, i32 held, i32 ti, i32 i) {
+  fb.byte(32); fb.u32leb(held);
+  fb.byte(251); fb.u32leb(2); fb.u32leb(ti); fb.u32leb(i);   // struct.get
 }
 
 /** Whether a written type is the placeholder `auto` (spec ch33). */
@@ -17034,6 +17069,7 @@ string unsupportedStmtIn(u8[] src, Lexed lexed, Env env, Stmt s) {
       for (i32 i = 0; i < targets.len(); i++) {
         match (peelLv(targets[i]).kind) {
           LIdent(tok): { }
+          LIndex(base, index): { }   // a local of an `async` function
           default: { return "a tuple assignment to something other than a local"; }
         }
       }

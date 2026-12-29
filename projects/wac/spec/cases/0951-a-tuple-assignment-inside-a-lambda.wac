@@ -1,0 +1,10 @@
+// expect: f() = 21
+// why: a lambda may assign the locals it captured with `(a, b) = e`, as it may with `a = e`
+// from: spec ch14 §wac-tuple-assign-vmhww2b
+export i32 f() {
+  i32 a = 1;
+  i32 b = 2;
+  fn<void()> g = () => { (a, b) = (b, a); };
+  g();
+  return a * 10 + b;
+}

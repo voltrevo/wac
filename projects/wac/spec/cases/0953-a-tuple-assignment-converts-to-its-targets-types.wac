@@ -1,0 +1,11 @@
+// expect: f() = 43
+// why: each member of `(a, b) = e` takes its target's type: a struct goes into a nullable local, a literal into a `u8`
+// from: spec ch14 §wac-tuple-assign-vmhww2b
+struct P { i32 x; }
+
+export i32 f() {
+  P? p = null;
+  u8 k = 1;
+  (p, k) = (P(4), 3);
+  return p!.x * 10 + (k as i32);
+}
