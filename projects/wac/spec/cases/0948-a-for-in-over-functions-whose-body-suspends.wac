@@ -1,0 +1,19 @@
+// expect: f() = 12
+// why: a `for … in` variable holding a function can be called after an `await` in the loop's body, whatever is iterated
+// spec: §wac-async-eager-2rf9kdp
+import { Vec } from "core";
+
+async i32 one() { return 1; }
+
+async i32 go(Vec<fn<i32()>> given) {
+  i32 s = 0;
+  for (fn<i32()> h in given) { await one(); s = s * 10 + h(); }
+  return s;
+}
+
+export i32 f() {
+  Vec<fn<i32()>> given = Vec<fn<i32()>>.create();
+  given.push(() => 1);
+  given.push(() => 2);
+  return go(given).wait()!;
+}
