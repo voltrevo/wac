@@ -292,6 +292,29 @@ export string test_a_call_to_an_unbound_name_is_an_undefined_name() {
   return t.report();
 }
 
+// ── A built-in type's name in call position ──────────────────────────────────────────────────────
+//
+// The parser reads `never(3)` as constructing the type `never`, also when the file declares a function `never`. The
+// checker let it through, and the emitter declined the whole function as "a construction kind", with no line.
+export string test_calling_a_built_in_types_name_says_so() {
+  T t = T.create();
+  string[] srcs = [
+    "i32 never(i32 a) { return a; }\nexport i32 f() { return never(3); }\n",
+    "export i32 f() { fn<i32(i32)> string = (i32 x) => x; return string(3); }\n",
+    "export i32 f() { return i32(3.5); }\n",
+    "export bool f() { return bool(1); }\n",
+  ];
+  string[] says = ["give it another name", "give it another name", "converted with `as i32`", "a type cannot be called"];
+  for (i32 i = 0; i < srcs.len(); i++) {
+    string[] got = wireLines(diagnoseGraphIn(["/p/m.wac"], [srcs[i]], Res.of(["/p"]), "/p/m.wac"));
+    t.eqI32(got.len(), 1, "expected one diagnostic — " + joinedWith(got, " | "));
+    if (got.len() != 1) { continue; }
+    t.eqStr(wireField(got[0], 4), "this is not something that can be called", "the headline");
+    t.isTrue(wireField(got[0], 5).indexOf(says[i]) >= 0, "and what to do: " + wireField(got[0], 5));
+  }
+  return t.report();
+}
+
 // ── A namespace import of a name the namespace does not have ─────────────────────────────────────
 //
 // `import { fs.Fs } from "wac"` after `Fs` left `fs` was reported as **"unexpected token … found '.'"**, five

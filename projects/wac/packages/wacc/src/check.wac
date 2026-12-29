@@ -2612,6 +2612,16 @@ i32 utf8Width(string s) {
  */
 export string typeNone() { return ""; }
 
+/** What to do instead of `name(…)`, where `name` is a built-in type: rename a function of that name, or convert with `as`. */
+string builtinTypeCalled(C c, string name) {
+  string said = "`" + name + "` is a built-in type";
+  if (c.funcAt(name) >= 0 || c.isStruct(name) || c.isDeclaredName(name)) {
+    return said + ", so `" + name + "(…)` cannot call what is declared with that name here — give it another name";
+  }
+  if (isValueType(name) && name != "bool") { return said + " — a number is converted with `as " + name + "`"; }
+  return said + ", and a type cannot be called";
+}
+
 /** Whether a name is one of the language's primitives, as opposed to a struct, enum or import. */
 export bool isPrimitiveName(string n) {
   return n == "i32" || n == "i64" || n == "u32" || n == "u64" ||
@@ -8901,6 +8911,9 @@ void checkExpr(C c, Expr e) {
             checkCallee(c, name, args, named, e);
           }
         }
+        // **`i32(x)` and `never(3)` name the type**, whatever else the file calls by that name, and a built-in type has
+        // nothing to construct. Unsaid, the emitter met it and declined with no line to look at.
+        Prim(ptok): { c.reportWith(errNotCallable(), e.line, e.col, builtinTypeCalled(c, tokenText(c, ptok))); }
         default: { }
       }
     }
