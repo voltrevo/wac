@@ -38,13 +38,14 @@ i32 uleb(u8[] b, i32[] at) {
   }
 }
 
-/** How many functions the module defines, and how many of its exports are bindgen glue. */
-struct Shape { i32 functions; i32 binds; }
+/** How many functions the module defines, how many of its exports are bindgen glue, and how many functions it declares for `ref.func`. */
+struct Shape { i32 functions; i32 binds; i32 declared; }
 
 Shape shapeOf(u8[] wasm) {
   i32[] at = [8];
   i32 functions = 0;
   i32 binds = 0;
+  i32 declared = 0;
   while (at[0] < wasm.len()) {
     i32 id = wasm[at[0]] as i32;
     at[0] = at[0] + 1;
@@ -60,9 +61,14 @@ Shape shapeOf(u8[] wasm) {
         uleb(wasm, at);
       }
     }
+    if (id == 9) {
+      // One segment, declarative (3), of plain functions (0): `emit.wac` writes no other.
+      if (uleb(wasm, at) != 1 || uleb(wasm, at) != 3 || uleb(wasm, at) != 0) { trap "not the element section emit.wac writes"; }
+      declared = uleb(wasm, at);
+    }
     at[0] = end;
   }
-  return Shape(functions, binds);
+  return Shape(functions, binds, declared);
 }
 
 /** Build `text` as a program, run it, and answer the module — or null, having said why. */
@@ -109,5 +115,27 @@ export string test_reading_a_file_adds_what_reading_needs(Sys sys) {
   t.isTrue(s.binds <= 40, "bindgen exports: " + itoa(s.binds));
   t.isTrue(s.functions <= 470, "functions: " + itoa(s.functions));
   t.isTrue(w!.len() <= 55000, "bytes: " + itoa(w!.len()));
+  return t.report();
+}
+
+/**
+ * Only a function used as a value is declared as one. The element section listed every function in the module until
+ * 2026-12-29: two bytes each, and for an engine a note that any of them may escape.
+ */
+export string test_only_functions_used_as_values_are_declared(Sys sys) {
+  T t = T.create();
+  string text = "import { Sys } from \"std\";\n"
+              + "i32 twice(i32 x) { return x * 2; }\n"
+              + "i32 thrice(i32 x) { return x * 3; }\n"
+              + "i32 both(fn<i32(i32)> f, i32 x) { return f(x) + thrice(x); }\n"
+              + "export void main(Sys sys) {\n"
+              + "  i32 by = 5;\n"
+              + "  sys.log(\"\\{both(twice, 1)} \\{both((i32 x) => x * by, 1)}\");\n"
+              + "}\n";
+  u8[]? w = built(sys, t, "values", text, "5 8\n");
+  if (w is null) { return t.report(); }
+  Shape s = shapeOf(w!);
+  t.isTrue(s.declared >= 2, "the two that are values: " + itoa(s.declared));
+  t.isTrue(s.declared * 2 < s.functions, "declared: " + itoa(s.declared) + " of " + itoa(s.functions));
   return t.report();
 }
