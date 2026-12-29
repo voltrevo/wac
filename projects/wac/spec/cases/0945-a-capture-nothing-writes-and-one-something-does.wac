@@ -1,0 +1,65 @@
+// expect: f() = 1111111
+// why: a lambda sees every write to what it captured, wherever the write is: after it is made, inside it, in a lambda
+//      inside it, in either of two instances of a generic; and what nothing writes reads the same without being shared
+// spec:  §wacc-lambda-capture
+//
+// A captured name is a cell only where something in its function assigns it. Each of these is a write the compiler
+// has to have noticed, next to a capture nothing writes; one that went unnoticed answers with the old value.
+import { Vec } from "core";
+
+struct P { i32 x; }
+
+i32 after() { i32 n = 1; i32 k = 10; fn<i32()> g = () => n + k; n = 5; return g(); }                    // 15
+i32 inside(i32 p) { i32 n = 1; fn<void()> g = () => { n += p; n++; }; g(); g(); return n; }               // 1 + 2(p + 1)
+i32 deeper() {
+  i32 n = 1;
+  i32 by = 3;
+  fn<void()> outer = () => { fn<void()> inner = () => { n = n * by; }; inner(); inner(); };
+  outer();
+  return n;                                                                                               // 9
+}
+i32 parameter(i32 p, i32 q) { fn<i32()> g = () => p * 10 + q; p = p + 1; return g(); }
+
+/** Two instances, whose captures are of different types: one is written, the other is not. */
+i32 instance<T>(T v, T w, fn<i32(T)> read) {
+  T moves = v;
+  T still = w;
+  fn<i32()> g = () => read(moves) * 10 + read(still);
+  moves = w;
+  return g();
+}
+
+/** A write through what a name holds is no write to the name: both sides hold the one object. */
+i32 through() {
+  P p = P(1);
+  i32[] a = [1, 2];
+  fn<void()> g = () => { p.x = p.x + 40; a[1]++; };
+  g();
+  p.x++;
+  return p.x + a[1];                                                                                      // 45
+}
+
+/** Each time round makes a new one, written or not. */
+i32 rounds() {
+  Vec<fn<i32()>> all = Vec.create();
+  for (i32 k = 0; k < 3; k++) {
+    i32 still = k;
+    i32 moves = k;
+    all.push(() => { moves++; return still * 10 + moves; });
+  }
+  i32 sum = 0;
+  for (fn<i32()> g in all) { g(); sum = sum + g(); }
+  return sum;                                                                                             // 2 + 13 + 24
+}
+
+export i32 f() {
+  i32 out = 0;
+  if (after() == 15) { out = out + 1; }
+  if (inside(4) == 11) { out = out + 10; }
+  if (deeper() == 9) { out = out + 100; }
+  if (parameter(1, 7) == 27) { out = out + 1000; }
+  if (instance(1, 2, (i32 x) => x) + instance("a", "abc", (string x) => x.len()) == 55) { out = out + 10000; }
+  if (through() == 45) { out = out + 100000; }
+  if (rounds() == 39) { out = out + 1000000; }
+  return out;
+}

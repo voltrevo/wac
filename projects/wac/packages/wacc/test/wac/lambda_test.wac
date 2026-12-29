@@ -528,20 +528,26 @@ export string test_a_captured_parameter_gets_its_cell_at_entry(Sys sys) {
 
 export string test_which_declarations_must_become_cells() {
   // **The mapping `design/lang/0002` calls the missing link.** A capture whose declaration is missing
-  // from this list would be copied rather than shared.
+  // from this list is copied rather than shared, so it holds every one something in the function assigns — before the
+  // lambda is made, after it, or inside it — and no other.
   T t = T.create();
   string[] what = [
                            "one captured local", "not the local next to it",
-                           "both, when both are captured", "nothing, for a captured parameter"
+                           "both, when both are captured and written", "nothing, for a captured parameter",
+                           "nothing, for a local nothing assigns", "the one that is assigned, of two",
+                           "nothing, for a write through a local"
   ];
   string[] src = [
-    "export i32 f() {\n  i32 n = 41;\n  fn<i32()> g = () => n + 1;\n  return g();\n}",
+    "export i32 f() {\n  i32 n = 41;\n  fn<i32()> g = () => n + 1;\n  n = 42;\n  return g();\n}",
     "export i32 f() {\n  i32 keep = 1;\n  i32 n = 41;\n  fn<i32()> g = () => n;\n" +
-    "  return g() + keep;\n}",
-    "export i32 f() {\n  i32 a = 40;\n  i32 b = 2;\n  fn<i32()> g = () => a + b;\n  return g();\n}",
-    "export i32 f(i32 p) {\n  fn<i32()> g = () => p;\n  return g();\n}"
+    "  keep++;\n  n++;\n  return g() + keep;\n}",
+    "export i32 f() {\n  i32 a = 40;\n  i32 b = 2;\n  fn<i32()> g = () => a + b;\n  a += 1;\n  b++;\n  return g();\n}",
+    "export i32 f(i32 p) {\n  fn<i32()> g = () => p;\n  p = 1;\n  return g();\n}",
+    "export i32 f() {\n  i32 n = 41;\n  fn<i32()> g = () => n + 1;\n  return g();\n}",
+    "export i32 f() {\n  i32 a = 40;\n  i32 b = 2;\n  fn<i32()> g = () => a + b;\n  b = 3;\n  return g();\n}",
+    "export i32 f() {\n  i32[] a = [40];\n  fn<void()> g = () => { a[0] = 2; };\n  a[0]++;\n  g();\n  return a[0];\n}"
   ];
-  string[] want = ["2:3", "3:3", "2:3 3:3", ""];
+  string[] want = ["2:3", "3:3", "2:3 3:3", "", "", "3:3", ""];
   for (i32 i = 0; i < src.len(); i++) {
     string[] lines = splitLines(lambdaReportFiles([ENTRY], [src[i] + "\n"], ENTRY));
     string last = lines.len() == 0 ? "" : lines[lines.len() - 1];
