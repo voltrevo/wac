@@ -1,0 +1,15 @@
+// expect: f() = 21
+// why: `(a, b) = e` assigns locals of an `async` function that are read again after an `await`
+// from: spec ch14 §wac-tuple-assign-vmhww2b
+async i32 one() { return 1; }
+
+async i32 go() {
+  i32 a = 1;
+  i32 b = 2;
+  await one();
+  (a, b) = (b, a);
+  await one();
+  return a * 10 + b;
+}
+
+export i32 f() { return go().wait()!; }

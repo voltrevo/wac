@@ -1,0 +1,10 @@
+// expect: f() = 21
+// why: `(a, b) = (b, a)` assigns the locals themselves, so a lambda that captured them sees the new values
+// from: spec ch14 §wac-tuple-assign-vmhww2b
+export i32 f() {
+  i32 a = 1;
+  i32 b = 2;
+  fn<i32()> g = () => a * 10 + b;
+  (a, b) = (b, a);
+  return g();
+}
