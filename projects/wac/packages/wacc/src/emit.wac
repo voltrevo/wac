@@ -7678,14 +7678,14 @@ u8[] emitModuleOfFront(Front f, bool checked, bool covered) {
     for (i32 i = 0; i < env.constCount; i++) {
       if (env.constGlobal[i] != g) { continue; }
       writeValType(globals, env, env.constTypes[i]);
-      bool here = !(env.constInits[i] is null) && isConstExpr(cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!);
+      bool here = !(env.constInits[i] is null) && constIsConstExpr(env, src, lexed, i);
       // Immutable is what a `const` is, and what it can be only when its value can be written here.
       // The rest are mutable and null until the start function has run, which is the one moment
       // anything is allowed to write them.
       globals.byte(here ? 0 : 1);
       if (here) {
         env.inConstExpr = true;
-        emitExprAt(globals, cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!, env.constTypes[i]);
+        emitConstInit(globals, env, src, lexed, i);
         env.inConstExpr = false;
       }
       if (!here) { emitDefault(globals, env, env.constTypes[i]); }
@@ -11713,7 +11713,7 @@ void emitExprAt(B fb, u8[] src, Lexed lexed, Env env, Expr e, string want) {
       // initialiser at every use was equivalent while an initialiser was arithmetic on literals; once
       // it can be a call it is not — the call would be *made* at each use.
       if (emitStaticScalar(fb, env, src, lexed, ci, env.constTypes[ci])) { return; }
-      emitExprAt(fb, cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!, env.constTypes[ci]);
+      emitConstInit(fb, env, src, lexed, ci);
     }
     // **Declined before emission reaches here** by `unsupportedExpr`, which names it. The arm exists
     // because the match is exhaustive, and it traps rather than emitting a plausible value: a wrong
@@ -17821,17 +17821,17 @@ string unsupportedExpr(u8[] src, Lexed lexed, Env env, Expr e) {
         // `static` of `Box<T>.shared()` — read as one with no global and declined the instance. `assignGlobals` gives a
         // global to exactly the constants whose initialiser this emitter can emit, so that is asked here, and the
         // answer is the same on either side of it.
-        if (env.constInits[ci] is not null
-            && unsupportedValueAt(cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!, ct) == "") {
-          return "";
-        }
+        if (env.constInits[ci] is not null && constUnsupported(env, src, lexed, ci) == "") { return ""; }
         return "a constant whose value is not a constant expression";
       }
       if (env.constInits[ci] is null) { return "a constant with no initialiser"; }
       // **A static that folds is its value**, so what its initialiser would need to run does not matter:
       // it never runs (spec ch28). One with storage is read from its global.
       if (constSubstitutes(env, src, lexed, ci) || env.constGlobal[ci] >= 0) { return ""; }
-      return unsupportedValue(cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!);
+      i32 was = enterConst(env, ci);
+      string why = unsupportedValue(cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!);
+      env.curFile = was;
+      return why;
     }
     // Reached only in a body the async lowering declined, so the reason is the lowering's.
     Await(operand): {
@@ -19637,6 +19637,43 @@ Lexed cLex(Env env, Lexed blob, i32 ci) {
   return lexFor(env.fileLexeds, blob, fi);
 }
 
+/**
+ * Go to the file static `ci` was declared in, and answer the one being read until now, which the caller puts back.
+ *
+ * `cSrc` and `cLex` say what the initialiser's tokens spell; this says what the names in it mean. Without it a name
+ * two files each declare was the other file's: a wrong value, or a module the engine refuses.
+ */
+i32 enterConst(Env env, i32 ci) {
+  i32 was = env.curFile;
+  i32 fi = ci < env.constInitFiles.len() ? env.constInitFiles[ci] : 0 - 1;
+  if (fi >= 0) { env.curFile = fi; }
+  return was;
+}
+
+/** `isConstExpr` of static `ci`'s initialiser, read in its own file. */
+bool constIsConstExpr(Env env, u8[] src, Lexed lexed, i32 ci) {
+  i32 was = enterConst(env, ci);
+  bool here = isConstExpr(cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!);
+  env.curFile = was;
+  return here;
+}
+
+/** `unsupportedValueAt` of static `ci`'s initialiser at the static's type, read in its own file. */
+string constUnsupported(Env env, u8[] src, Lexed lexed, i32 ci) {
+  i32 was = enterConst(env, ci);
+  string why = unsupportedValueAt(cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!,
+                                  env.constTypes[ci]);
+  env.curFile = was;
+  return why;
+}
+
+/** Static `ci`'s initialiser, pushed at the static's type, read in its own file. */
+void emitConstInit(B fb, Env env, u8[] src, Lexed lexed, i32 ci) {
+  i32 was = enterConst(env, ci);
+  emitExprAt(fb, cSrc(env, src, ci), cLex(env, lexed, ci), env, env.constInits[ci]!, env.constTypes[ci]);
+  env.curFile = was;
+}
+
 /** That file's source, or the blob when there is no per-file set. */
 u8[] srcFor(u8[][] srcs, u8[] blob, i32 fi) {
   return fi >= 0 && fi < srcs.len() ? srcs[fi] : blob;
@@ -20256,7 +20293,7 @@ bool needsStartFunction(Env env, u8[] src, Lexed lexed) {
   for (i32 i = 0; i < env.constCount; i++) {
     if (env.constGlobal[i] < 0) { continue; }
     if (env.constInits[i] is null) { continue; }
-    if (!isConstExpr(cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!)) { return true; }
+    if (!constIsConstExpr(env, src, lexed, i)) { return true; }
   }
   return false;
 }
@@ -20626,8 +20663,8 @@ void emitStartFunction(B funcs, B code, u8[] src, Lexed lexed, Env env, i32 inde
     i32 i = order[oi];
     if (env.constGlobal[i] < 0) { continue; }
     if (env.constInits[i] is null) { continue; }
-    if (isConstExpr(cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!)) { continue; }
-    emitExprAt(insns, cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!, env.constTypes[i]);
+    if (constIsConstExpr(env, src, lexed, i)) { continue; }
+    emitConstInit(insns, env, src, lexed, i);
     insns.byte(36);   // global.set
     insns.u32leb(env.constGlobal[i]);
   }
@@ -20663,14 +20700,13 @@ void assignGlobals(Env env, u8[] src, Lexed lexed) {
       // that does neither — a call it could not finish — is stored and written once at instantiation,
       // as an array in this position always was, rather than called once per read.
       if (constSubstitutes(env, src, lexed, i)) { continue; }
-      if (isConstExpr(cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!)) { continue; }
+      if (constIsConstExpr(env, src, lexed, i)) { continue; }
     }
     // **Not only the constant expressions.** wasm's sense of one is far narrower than wac's — no
     // arithmetic, no call, no concatenation — and a constant it cannot express is not a constant it
     // cannot *have*: the global is declared mutable and assigned at instantiation instead. What
     // still has to hold is that the initialiser is an expression this emitter can emit at all.
-    if (unsupportedValueAt(cSrc(env, src, i), cLex(env, lexed, i), env, env.constInits[i]!,
-                           env.constTypes[i]) != "") { continue; }
+    if (constUnsupported(env, src, lexed, i) != "") { continue; }
     env.constGlobal[i] = next;
     next = next + 1;
   }
