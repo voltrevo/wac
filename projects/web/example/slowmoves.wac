@@ -1,0 +1,23 @@
+// A page slower than the pointer over it: what `test/moves_live.test.ts` builds and opens. Each event takes it at least
+// 10 ms, and `#said` lists what it was told, in order: each move by where it was, and each press and lift by its name.
+
+import { ElementEvent, Node, Page, Ui, html.div, html.p } from "../src/page.wac";
+
+Node Slow(Ui ui, Page page) {
+  auto said = ui.state("");
+  fn<void(ElementEvent)> heard = (ElementEvent e) => {
+    f64 from = page.now();
+    while (page.now() - from < 10.0) { }
+    string what = e.kind == "pointermove" ? "\{e.pointer}:\{e.x}" : e.kind;
+    said.update((string s) => s + what + " ");
+  };
+  return <div>
+    <div id="pad" style="height: 200px" onpointermove={heard} onpointerdown={heard} onpointerup={heard}></div>
+    <p id="said">{said.get()}</p>
+  </div>;
+}
+
+export async i32 main(Page page) {
+  page.mount((Ui ui) => <Slow page={page}/>);
+  return 0;
+}

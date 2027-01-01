@@ -381,6 +381,18 @@ export string programSide() {
           for (const w of waiting) { if (seen !== "" && seen !== w.known) answer(w.id, 0, seen, NONE, 0n, 0n, 0); else seenAsks.push(w); }
         };
         const strip = (h) => h.startsWith("#") ? h.slice(1) : h;
+        // **Of a pointer's moves only the newest waits.** The program takes one event a turn, and none while it works, so
+        // one that is slower than the finger would otherwise go through every move in turn, and go on moving long after
+        // the finger had stopped. A browser does the same with moves its page is slow to take. Only moves since the last
+        // event of any other kind are looked at, so each press and lift still comes after the last move before it.
+        const isMove = (e) => e[1] === "pointermove" || e[1] === "pointerrawupdate";
+        const happened = (e) => {
+          for (let k = events.length - 1; isMove(e) && k >= 0 && isMove(events[k]); k--) {
+            // The same kind, for the same listener, by the same pointer.
+            if (events[k][1] === e[1] && events[k][3] === e[3] && events[k][11] === e[11]) { events.splice(k, 1); break; }
+          }
+          events.push(e);
+        };
         const giveEvent = (id, [seq, kind, target, listener, value, x, y, mods, selStart, selEnd, at, pointer]) => {
           const k = enc.encode(kind), b = new Uint8Array(24 + k.length), v = new DataView(b.buffer);
           v.setInt32(0, seq, true); v.setInt32(4, selStart, true); v.setInt32(8, selEnd, true);
@@ -793,7 +805,7 @@ export string programSide() {
             case "rtcAnswer": { const [, req, ok, text] = m; const id = rtcAsks.get(req); rtcAsks.delete(req);
                                 if (id !== undefined) answer(id, ok ? 0 : 5, ok ? "" : text, ok ? enc.encode(text) : NONE, 0n, 0n, 0);
                                 return; }
-            case "el": events.push(m.slice(1)); return flush();
+            case "el": happened(m.slice(1)); return flush();
             case "file": files.push(m.slice(1)); return flush();
             case "where": at = m[1]; return located();
             case "path": path = m[1]; return pathed();
