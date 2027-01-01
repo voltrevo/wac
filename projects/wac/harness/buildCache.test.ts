@@ -83,6 +83,8 @@ Deno.test("an application's key covers the host, the grants and the target", asy
   assertEquals(joined.includes(host), true, "host/deno.ts is in the key");
   const browser = await Deno.readTextFile("packages/platform/host/browser.ts");
   assertEquals(joined.includes(browser), true, "and so is every other host");
+  const nodeNet = await Deno.readTextFile("packages/platform/host/nodeNet.js");
+  assertEquals(joined.includes(nodeNet), true, "and the one that isn't TypeScript");
   const build = await Deno.readTextFile("packages/platform/build.ts");
   assertEquals(joined.includes(build), true, "and build.ts, which assembles them");
   assertEquals(joined.includes("one") && joined.includes("two"), true, "and the program's sources");
