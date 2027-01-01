@@ -304,7 +304,7 @@ function claim(b: Bridge): number {
  * slot with `OP_CONTINUE` — so that slot stays this call's until the last piece, which the host sends
  * without waiting on anything.
  */
-function drain(b: Bridge): number {
+export function drain(b: Bridge): number {
   const c = calls(b);
   let freed = 0;
   for (let i = 0; i < SLOTS; i++) {
@@ -454,6 +454,11 @@ export function submit(b: Bridge, op: number, payload: Uint8Array): Ticket {
 /** Whether the answer has landed. Never blocks. */
 export function isDone(b: Bridge, t: Ticket): boolean {
   drain(b);
+  return landed(b, t);
+}
+
+/** `isDone` as of the last `drain`: for asking about many calls, which takes one look at the ring rather than one each. */
+export function landed(b: Bridge, t: Ticket): boolean {
   const c = calls(b);
   // A ticket collected or cancelled counts as done: there is nothing left to wait for.
   return c.answered.has(t.id) || !c.outstanding.has(t.id);

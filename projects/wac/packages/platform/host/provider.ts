@@ -21,9 +21,11 @@ import {
   collect,
   hostCall,
   HostCallError,
+  drain,
   i32le,
   i64le,
   isDone,
+  landed,
   waitAny as waitOn,
   readI32le,
   readI64le,
@@ -483,9 +485,11 @@ export function hostFor(
    * step 6), so a request abandoned without being waited for can still be dropped and what it opened closed.
    */
   const deliverReady = (ids: number[]) => {
+    // Once, not once an id: a server waits on thousands, and a drain goes through the whole ring.
+    drain(b);
     for (const id of ids) {
       const f = flights.get(id);
-      if (f === undefined || !isDone(b, f.t)) continue;
+      if (f === undefined || !landed(b, f.t)) continue;
       flights.delete(id);
       deliver(id, reply(f.op, f.t));
     }
