@@ -13,9 +13,10 @@
 //
 // **Function roots** are what something outside a function body can name: the exports, the start function, every
 // function an active or passive element segment holds (`call_indirect`'s table), and every `ref.func` in a global's
-// initialiser. A declarative segment only declares what `ref.func` may name, so it is not a root; it is renumbered
-// and loses what was dropped. **Type roots** are every type a kept function, import, global, table, tag or segment
-// names, and a kept type keeps every type it names in turn.
+// initialiser. A declarative segment only declares what `ref.func` may name, so it is not a root, and it is written
+// again with just the functions a kept body's `ref.func` does name: the emitter lists every function there is, since
+// it has not written the bodies yet when it could know. **Type roots** are every type a kept function, import,
+// global, table, tag or segment names, and a kept type keeps every type it names in turn.
 //
 // **It declines rather than guesses.** An instruction it does not know the immediates of — SIMD, or one added to the
 // emitter after this was written — makes it answer the module unchanged, since a mis-read immediate would read the
@@ -111,13 +112,16 @@ struct Rw {
   i32[] tyMap;
   Ints fns;
   Ints tys;
+  /** Of `fns`, the ones a `ref.func` named. */
+  Ints refs;
 
   Rw reading(u8[] b, i32 at) {
-    return Rw(b, at, false, false, ShakeOut.create(), i32[].filled(0, 0), i32[].filled(0, 0), Ints.create(), Ints.create());
+    return Rw(b, at, false, false, ShakeOut.create(), i32[].filled(0, 0), i32[].filled(0, 0), Ints.create(), Ints.create(),
+              Ints.create());
   }
 
   Rw writingTo(u8[] b, i32 at, ShakeOut o, i32[] fnMap, i32[] tyMap) {
-    return Rw(b, at, false, true, o, fnMap, tyMap, Ints.create(), Ints.create());
+    return Rw(b, at, false, true, o, fnMap, tyMap, Ints.create(), Ints.create(), Ints.create());
   }
 
   /** A byte, not copied. */
@@ -292,8 +296,11 @@ bool walk(Rw r) {
     } else if (op == 14) {                            // br_table
       i32 n = r.u32();
       for (i32 i = 0; i <= n; i++) { r.leb(); }
-    } else if (op == 16 || op == 18 || op == 210) {   // call, return_call, ref.func
+    } else if (op == 16 || op == 18) {                // call, return_call
       r.fnIdx();
+    } else if (op == 210) {                           // ref.func
+      r.fnIdx();
+      if (!r.bad) { r.refs.push(r.fns.v[r.fns.n - 1]); }
     } else if (op == 17 || op == 19) {                // call_indirect, return_call_indirect
       r.tyIdx();
       r.leb();
@@ -511,6 +518,7 @@ export u8[] shake(u8[] wasm) {
   i32[] bodyFrom = i32[].filled(defined, 0);
   i32[] bodyTo = i32[].filled(defined, 0);
   i32[] fnEdgeFrom = i32[].filled(defined + 1, 0);
+  i32[] refFrom = i32[].filled(defined + 1, 0);
   i32[] tyRefFrom = i32[].filled(defined + 1, 0);
   Rw c = Rw.reading(wasm, secs[codeSec].from);
   if (c.u32() != defined) { return wasm; }
@@ -519,12 +527,14 @@ export u8[] shake(u8[] wasm) {
     bodyFrom[f] = c.at;
     bodyTo[f] = c.at + size;
     fnEdgeFrom[f] = c.fns.n;
+    refFrom[f] = c.refs.n;
     tyRefFrom[f] = c.tys.n;
     i32 groups = c.u32();
     for (i32 g = 0; g < groups; g++) { c.leb(); c.valType(); }
     if (c.bad || !walk(c) || c.at != bodyTo[f]) { return wasm; }
   }
   fnEdgeFrom[defined] = c.fns.n;
+  refFrom[defined] = c.refs.n;
   tyRefFrom[defined] = c.tys.n;
 
   // The function roots, and the types named outside any function.
@@ -603,6 +613,13 @@ export u8[] shake(u8[] wasm) {
     for (i32 e = fnEdgeFrom[d]; e < fnEdgeFrom[d + 1]; e++) { work.push(c.fns.v[e]); }
   }
 
+  // Every function a kept one names with `ref.func`, which is what has to be declared.
+  bool[] named = bool[].filled(total, false);
+  for (i32 f = 0; f < defined; f++) {
+    if (!live[imported + f]) { continue; }
+    for (i32 e = refFrom[f]; e < refFrom[f + 1]; e++) { named[c.refs.v[e]] = true; }
+  }
+
   // Every type a kept function names, and every type those name.
   for (i32 f = 0; f < defined; f++) {
     if (!live[imported + f]) { continue; }
@@ -627,7 +644,6 @@ export u8[] shake(u8[] wasm) {
   i32[] tyMap = i32[].filled(typeCount, 0 - 1);
   i32 keptTypes = 0;
   for (i32 i = 0; i < typeCount; i++) { if (tyLive[i]) { tyMap[i] = keptTypes; keptTypes = keptTypes + 1; } }
-  if (kept == total && keptTypes == typeCount) { return wasm; }
 
   ShakeOut out = ShakeOut.create();
   out.range(wasm, 0, 8);
@@ -702,7 +718,7 @@ export u8[] shake(u8[] wasm) {
           if (!elemSegment(q)) { return wasm; }
           continue;
         }
-        // A declarative segment of indices keeps the functions that are still there; it never held a root.
+        // A declarative segment of indices keeps the functions something names; it never held a root.
         q.u32();
         q.byte();
         i32 m = q.readU32();
@@ -710,10 +726,12 @@ export u8[] shake(u8[] wasm) {
         i32 keep = 0;
         for (i32 k = 0; k < m && !q.bad; k++) {
           idx[k] = q.readU32();
-          if (mapped(fnMap, idx[k]) >= 0) { keep = keep + 1; }
+          if (idx[k] >= 0 && idx[k] < total && named[idx[k]]) { keep = keep + 1; }
         }
         body.u32(keep);
-        for (i32 k = 0; k < m; k++) { if (mapped(fnMap, idx[k]) >= 0) { body.u32(fnMap[idx[k]]); } }
+        for (i32 k = 0; k < m; k++) {
+          if (idx[k] >= 0 && idx[k] < total && named[idx[k]]) { body.u32(fnMap[idx[k]]); }
+        }
       }
     } else if (id == 10) {
       body.u32(kept - imported);
