@@ -1,0 +1,19 @@
+// One write that is longer than the file is allowed to grow, and what it answered — `runtimes_test.wac` runs it under
+// `ulimit -f`, which cuts a write short just as a disk with a little room left does.
+//
+//   shortwrite_probe <file>
+
+import { Output, Sys } from "std";
+
+static i32 LONG = 65536;
+
+export async i32 main(Sys sys) {
+  string path = sys.args()[0];
+  await sys.files().writeFile(path, "before\n".toBytes());
+  Output out = (await sys.files().openAppend(path)).unwrap();
+  bool said = (await out.write(u8[].filled(LONG, 97 as u8))).isOk();
+  await out.close();
+  bool all = (await sys.files().readFile(path)).unwrap().len() == LONG + 7;
+  await sys.stdout().line("write: \{said ? "ok" : "failed"}, the file: \{all ? "all of it" : "a part"}");
+  return 0;
+}

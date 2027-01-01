@@ -25,6 +25,7 @@ import { flatten } from "core";
 static string WC = "packages/platform/example/wc.wac";
 static string ROUNDTRIP = "packages/platform/example/roundtrip.wac";
 static string PROBE = "packages/platform/test/wac/exec_probe.wac";
+static string SHORTWRITE = "packages/platform/test/wac/shortwrite_probe.wac";
 
 string root(Env env) { return flatten(env.cwd().wait()).unwrap(); }
 
@@ -357,6 +358,36 @@ export string test_the_two_runtimes_agree_about_running_a_host_program(Sys sys) 
           "the inherited stream differed between the runtimes");
   t.eqStr(trimmed(string.fromBytes(d!.stdout)), "from the grandchild",
           "the grandchild's line reached the probe's own stdout");
+  fs.remove(dir, true).wait();
+  return t.report();
+}
+
+/**
+ * **A write that only partly fits is a failed write.**
+ *
+ * The system answers such a write with how many bytes it took, and gives its error to the next one. Node hands that
+ * number on, so a host that doesn't look at it says `Ok` about a file with its end missing. Run without a limit too:
+ * a probe that always failed would pass the other half.
+ */
+export string test_the_two_runtimes_say_so_when_only_part_of_a_write_fits(Sys sys) {
+  Files fs = sys.files();
+  Procs procs = sys.procs();
+  T t = T.create();
+  string dir = freshScratch(t, sys.env(), fs, "shortwrite");
+  for (string runtime in ["deno", "node"]) {
+    string built = "\{dir}/probe-\{runtime}";
+    if (!build(t, procs, SHORTWRITE, built, runtime, ["--allow-read", "--allow-write"])) { continue; }
+    string run = runtime == "deno" ? "deno run -A" : "node";
+    for (bool limited in [false, true]) {
+      // The signal is ignored, as Node does by itself: without that the limit ends the program instead.
+      string limit = limited ? "trap '' XFSZ; ulimit -f 16; " : "";
+      Exec? x = flatten(procs.exec("/bin/sh", ["-c", "\{limit}exec \{run} '\{built}' '\{dir}/\{runtime}.txt'"],
+                                   u8[](), ChildEnv.inherited(), Launch.plain()).wait()).ok();
+      t.eqStr(x is null ? "(no shell)" : trimmed(string.fromBytes(x!.stdout)),
+              limited ? "write: failed, the file: a part" : "write: ok, the file: all of it",
+              "\{runtime}, \{limited ? "with" : "without"} a limit: \{x is null ? "" : string.fromBytes(x!.stderr)}");
+    }
+  }
   fs.remove(dir, true).wait();
   return t.report();
 }
