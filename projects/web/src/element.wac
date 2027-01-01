@@ -66,6 +66,9 @@ export struct ElementEvent {
    * Where the pointer is, in the pixels of the element that listened — not of whatever smaller element
    * it is over — for a pointer event; 0 otherwise. A canvas's are its backing store's. For `resize`, which a
    * program listens for with `Element.on`, the element's width and height on screen, in the device's pixels.
+   *
+   * A program slower than the pointer is told where it is, not everywhere it was: of the moves it hasn't had yet only
+   * the newest is kept, for each pointer and each listener. Presses and lifts all come, each after the last move before it.
    */
   i32 x;
   i32 y;
