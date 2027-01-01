@@ -1,0 +1,35 @@
+// expect: f() = 11111
+// why: in an `async` function a lambda sees writes from before and after an `await`, its own writes are kept across one,
+//      and what nothing writes is still there after one
+// spec:  §wacc-lambda-capture
+import { Vec } from "core";
+
+async i32 one() { return 1; }
+
+async i32 after() { i32 n = 1; fn<i32()> g = () => n; await one(); n = n + 10; await one(); return g(); }
+async i32 inside() { i32 n = 1; fn<void()> g = () => { n = n + 5; }; await one(); g(); await one(); g(); return n; }
+async i32 unwritten(i32 p) { i32 n = p * 2; fn<i32()> g = () => n + p; await one(); return g(); }
+async i32 awaited() { i32 n = await one(); fn<i32()> g = () => n; n = n + await one(); return g(); }
+async i32 rounds() {
+  Vec<fn<i32()>> all = Vec.create();
+  for (i32 k = 0; k < 3; k++) {
+    i32 still = k;
+    i32 moves = k;
+    all.push(() => still * 10 + moves);
+    await one();
+    moves = moves + 1;
+  }
+  i32 sum = 0;
+  for (i32 k = 0; k < 3; k++) { fn<i32()> g = all.get(k); sum = sum + g(); }
+  return sum;                                                                                             // 1 + 12 + 23
+}
+
+export i32 f() {
+  i32 out = 0;
+  if (after().wait()! == 11) { out = out + 1; }
+  if (inside().wait()! == 11) { out = out + 10; }
+  if (unwritten(4).wait()! == 12) { out = out + 100; }
+  if (awaited().wait()! == 2) { out = out + 1000; }
+  if (rounds().wait()! == 36) { out = out + 10000; }
+  return out;
+}

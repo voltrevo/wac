@@ -2880,15 +2880,22 @@ export struct Env {
    */
   i32 emittingLambda;
   /**
-   * Every name assigned anywhere in the function being walked, and which lambdas capture one.
+   * Every name assigned anywhere in the function being walked, and which captures need a cell.
    *
-   * Capture is by reference (`design/lang/0002`): a lambda capturing a name that is written, from
-   * either side, is marked in `lambdaWrites`, and that name becomes a cell — a local at its `Var`, a
-   * parameter at function entry — which the lambda and the enclosing function both read and write.
+   * Capture is by reference (`design/lang/0002`): a captured name that is written, from either side,
+   * becomes a cell — a local at its `Var`, a parameter at function entry — which the lambda and the
+   * enclosing function both read and write. One that nothing in the function assigns is the same value
+   * for as long as anyone can read it, so the lambda's record holds the value and there is no cell.
+   * `capCells[li][c]` says which, and `settleCaptures` decides it once a function's walk is over. It is
+   * by name, so two variables of one name are treated alike and a cell may be made that nothing needed.
    */
   string[] assignedNames;
   i32 assignedCount;
-  bool[] lambdaWrites;
+  bool[][] capCells;
+  /** Where the function being walked begins in the tables of lambdas, promoted declarations and parameters. */
+  i32 walkFirstLambda;
+  i32 walkFirstPromoted;
+  i32 walkFirstParamCell;
   /**
    * Each generic struct's type-parameter names, comma-joined — `Slot` → `T`, `Map` → `K,V`.
    *
@@ -2934,13 +2941,15 @@ export struct Env {
   /** And the file — see `Env.promotedFile`. */
   i32[] paramCellFile;
   string[] paramCellName;
+  /** And the instantiation — see `Env.promotedInst`. */
+  string[] paramCellInst;
   i32 paramCellCount;
 
   void noteParamCell(this, i32 line, i32 col, string name) {
     for (i32 i = 0; i < this.paramCellCount; i++) {
       if (this.paramCellLine[i] == line && this.paramCellCol[i] == col
           && this.paramCellFile[i] == this.curFile
-          && this.paramCellName[i] == name) { return; }
+          && this.paramCellName[i] == name && this.paramCellInst[i] == this.curInst) { return; }
     }
     // **Grown, never dropped** — a parameter left out was not made a cell, and a lambda capturing it stopped sharing its
     // writes with the function (the sweep after `issues/lang/0468d`). The table is the whole module's, never reset.
@@ -2950,18 +2959,22 @@ export struct Env {
       i32[] c = i32[].filled(room, 0);
       i32[] f = i32[].filled(room, 0);
       string[] n = string[].defaulted(room);
+      string[] inst = string[].defaulted(room);
       for (i32 i = 0; i < this.paramCellCount; i++) {
-        l[i] = this.paramCellLine[i]; c[i] = this.paramCellCol[i]; f[i] = this.paramCellFile[i]; n[i] = this.paramCellName[i];
+        l[i] = this.paramCellLine[i]; c[i] = this.paramCellCol[i]; f[i] = this.paramCellFile[i];
+        n[i] = this.paramCellName[i]; inst[i] = this.paramCellInst[i];
       }
       this.paramCellLine = l;
       this.paramCellCol = c;
       this.paramCellFile = f;
       this.paramCellName = n;
+      this.paramCellInst = inst;
     }
     this.paramCellLine[this.paramCellCount] = line;
     this.paramCellCol[this.paramCellCount] = col;
     this.paramCellFile[this.paramCellCount] = this.curFile;
     this.paramCellName[this.paramCellCount] = name;
+    this.paramCellInst[this.paramCellCount] = this.curInst;
     this.paramCellCount = this.paramCellCount + 1;
   }
 
@@ -2969,7 +2982,7 @@ export struct Env {
     for (i32 i = 0; i < this.paramCellCount; i++) {
       if (this.paramCellLine[i] == line && this.paramCellCol[i] == col
           && this.paramCellFile[i] == this.curFile
-          && this.paramCellName[i] == name) { return true; }
+          && this.paramCellName[i] == name && this.paramCellInst[i] == this.curInst) { return true; }
     }
     return false;
   }
@@ -2998,6 +3011,10 @@ export struct Env {
    * next door.
    */
   i32[] promotedFile;
+  /** And its name: a lowered `async` body puts several declarations at one position, and not all of them need a cell. */
+  string[] promotedName;
+  /** And the instantiation, as `lambdaInst` is: a branch a `typeref` folds away may be the one that assigns it. */
+  string[] promotedInst;
   i32 promotedCount;
   /**
    * Which local slots hold a **cell** rather than a value — `design/lang/0002` tier two.
@@ -3373,10 +3390,11 @@ export struct Env {
   }
 
   /** Record that the declaration at this position is captured, so it becomes a cell. */
-  void notePromoted(this, i32 line, i32 col) {
+  void notePromoted(this, i32 line, i32 col, string name) {
     for (i32 i = 0; i < this.promotedCount; i++) {
       if (this.promotedLine[i] == line && this.promotedCol[i] == col
-          && this.promotedFile[i] == this.curFile) { return; }
+          && this.promotedFile[i] == this.curFile && this.promotedName[i] == name
+          && this.promotedInst[i] == this.curInst) { return; }
     }
     // **Grown, never dropped** — a declaration left out was not made a cell, so a lambda and its function each wrote
     // their own copy (the sweep after `issues/lang/0468d`). The table is the whole module's, never reset.
@@ -3385,22 +3403,32 @@ export struct Env {
       i32[] l = i32[].filled(room, 0);
       i32[] c = i32[].filled(room, 0);
       i32[] f = i32[].filled(room, 0);
-      for (i32 i = 0; i < this.promotedCount; i++) { l[i] = this.promotedLine[i]; c[i] = this.promotedCol[i]; f[i] = this.promotedFile[i]; }
+      string[] n = string[].defaulted(room);
+      string[] inst = string[].defaulted(room);
+      for (i32 i = 0; i < this.promotedCount; i++) {
+        l[i] = this.promotedLine[i]; c[i] = this.promotedCol[i]; f[i] = this.promotedFile[i];
+        n[i] = this.promotedName[i]; inst[i] = this.promotedInst[i];
+      }
       this.promotedLine = l;
       this.promotedCol = c;
       this.promotedFile = f;
+      this.promotedName = n;
+      this.promotedInst = inst;
     }
     this.promotedLine[this.promotedCount] = line;
     this.promotedCol[this.promotedCount] = col;
     this.promotedFile[this.promotedCount] = this.curFile;
+    this.promotedName[this.promotedCount] = name;
+    this.promotedInst[this.promotedCount] = this.curInst;
     this.promotedCount = this.promotedCount + 1;
   }
 
   /** Whether the declaration at this position is captured by some lambda. */
-  bool isPromoted(const this, i32 line, i32 col) {
+  bool isPromoted(const this, i32 line, i32 col, string name) {
     for (i32 i = 0; i < this.promotedCount; i++) {
       if (this.promotedLine[i] == line && this.promotedCol[i] == col
-          && this.promotedFile[i] == this.curFile) { return true; }
+          && this.promotedFile[i] == this.curFile && this.promotedName[i] == name
+          && this.promotedInst[i] == this.curInst) { return true; }
     }
     return false;
   }
@@ -3410,7 +3438,12 @@ export struct Env {
     for (i32 i = 0; i < this.assignedCount; i++) {
       if (this.assignedNames[i] == name) { return; }
     }
-    if (this.assignedCount >= this.assignedNames.len()) { return; }
+    // **Grown, never dropped** — a name left out would be captured by value, and its writes lost.
+    if (this.assignedCount >= this.assignedNames.len()) {
+      string[] n = string[].defaulted(this.assignedNames.len() * 2 + 64);
+      for (i32 i = 0; i < this.assignedCount; i++) { n[i] = this.assignedNames[i]; }
+      this.assignedNames = n;
+    }
     this.assignedNames[this.assignedCount] = name;
     this.assignedCount = this.assignedCount + 1;
   }
@@ -3420,6 +3453,50 @@ export struct Env {
       if (this.assignedNames[i] == name) { return true; }
     }
     return false;
+  }
+
+  /** Begin walking a function: nothing in scope, nothing assigned, and what it records starts here. */
+  void startWalk(this) {
+    this.walkCount = 0;
+    this.assignedCount = 0;
+    this.walkFirstLambda = this.lambdaCount;
+    this.walkFirstPromoted = this.promotedCount;
+    this.walkFirstParamCell = this.paramCellCount;
+  }
+
+  /**
+   * End it: every capture, declaration and parameter it recorded whose name the function never assigns needs no
+   * cell after all. Only here, since a name read by a lambda may be assigned further down.
+   *
+   * A declaration another walk recorded first is left alone, so its slot may hold a cell this function's capture
+   * does not want; `emitCapture` reads through it.
+   */
+  void settleCaptures(this) {
+    for (i32 li = this.walkFirstLambda; li < this.lambdaCount; li++) {
+      for (i32 c = 0; c < this.lambdaCapCount[li]; c++) { this.capCells[li][c] = this.isAssigned(this.capNames[li][c]); }
+    }
+    i32 p = this.walkFirstPromoted;
+    for (i32 i = p; i < this.promotedCount; i++) {
+      if (!this.isAssigned(this.promotedName[i])) { continue; }
+      this.promotedLine[p] = this.promotedLine[i];
+      this.promotedCol[p] = this.promotedCol[i];
+      this.promotedFile[p] = this.promotedFile[i];
+      this.promotedName[p] = this.promotedName[i];
+      this.promotedInst[p] = this.promotedInst[i];
+      p = p + 1;
+    }
+    this.promotedCount = p;
+    i32 q = this.walkFirstParamCell;
+    for (i32 i = q; i < this.paramCellCount; i++) {
+      if (!this.isAssigned(this.paramCellName[i])) { continue; }
+      this.paramCellLine[q] = this.paramCellLine[i];
+      this.paramCellCol[q] = this.paramCellCol[i];
+      this.paramCellFile[q] = this.paramCellFile[i];
+      this.paramCellName[q] = this.paramCellName[i];
+      this.paramCellInst[q] = this.paramCellInst[i];
+      q = q + 1;
+    }
+    this.paramCellCount = q;
   }
 
   /** The index of `name` among lambda `li`'s captures, or -1. */
@@ -3457,11 +3534,13 @@ export struct Env {
         captured = true;
       }
     }
-    // The declaration this name came from becomes a cell. A parameter records -1 and is skipped:
-    // it has no `Var` to promote, and needs a cell made at function entry instead — the piece that
-    // is still missing.
+    // A `void` one has no value for a record to hold, so it keeps its cell and the placeholder in it.
+    if (captured && this.walkTypes[at] == "void") { this.noteAssigned(name); }
+    // The declaration this name came from becomes a cell, unless `settleCaptures` finds nothing assigns
+    // it. A parameter records -1 and is skipped: it has no `Var` to promote, and gets its cell at
+    // function entry, below.
     if (captured && this.walkDeclLine[at] >= 0) {
-      this.notePromoted(this.walkDeclLine[at], this.walkDeclCol[at]);
+      this.notePromoted(this.walkDeclLine[at], this.walkDeclCol[at], name);
     }
     // **A captured parameter is keyed by whatever owns it, which may be a lambda.**
     // `issues/lang/0296c`: `walkFuncLine`/`walkFuncCol` name the innermost *declaration* — a
@@ -3502,12 +3581,17 @@ export struct Env {
       i32 grown = n < 8 ? 8 : n * 2;
       string[] nn = string[].filled(grown, "");
       string[] nt = string[].filled(grown, "");
-      for (i32 i = 0; i < n; i++) { nn[i] = this.capNames[li][i]; nt[i] = this.capTypes[li][i]; }
+      bool[] nc = bool[].filled(grown, false);
+      for (i32 i = 0; i < n; i++) {
+        nn[i] = this.capNames[li][i]; nt[i] = this.capTypes[li][i]; nc[i] = this.capCells[li][i];
+      }
       this.capNames[li] = nn;
       this.capTypes[li] = nt;
+      this.capCells[li] = nc;
     }
     this.capNames[li][n] = name;
     this.capTypes[li][n] = ty;
+    this.capCells[li][n] = true;    // until `settleCaptures` says otherwise
     this.lambdaCapCount[li] = n + 1;
   }
 
@@ -3601,7 +3685,7 @@ export struct Env {
     // **Every table indexed by a lambda's number takes `lambdas`**, raised from 1024 on 2026-11-01, when
     // wac-desktop — the desktop, its apps, `web` and the shell in one module — reached 1024 and its build
     // stopped. They are eleven, two of them far from the rest (`capNames`, `capTypes`, `lambdaCapCount`
-    // after the walk's scope, and `lambdaWrites` after `assignedCount`), and one name is what keeps a later
+    // after the walk's scope, and `capCells` after `assignedCount`), and one name is what keeps a later
     // raise from finding nine and missing two, as the function table's first raise did.
     i32 lambdas = 4096;
     return Env(string[].defaulted(2048), string[].defaulted(2048), 0, 0, 0, -1, -1, string[].defaulted(1024), 0, string[].defaulted(sigs), 0,
@@ -3646,10 +3730,13 @@ export struct Env {
                i32[].filled(lambdas, 0), 0, 0,
                string[].filled(4096, ""), string[].filled(4096, ""), i32[].filled(4096, 0), i32[].filled(4096, 0), 0,
                string[][].filled(lambdas, string[]()), string[][].filled(lambdas, string[]()), i32[].filled(lambdas, 0),
-               0, 0, i32[].filled(64, 0), i32[].filled(64, 0), 0, -1, string[].filled(4096, ""), 0, bool[].filled(lambdas, false),
+               0, 0, i32[].filled(64, 0), i32[].filled(64, 0), 0, -1, string[].filled(4096, ""), 0,
+               bool[][].filled(lambdas, bool[]()), 0, 0, 0,
                string[].filled(1024, ""), string[].filled(1024, ""), 0,
-               i32[].filled(4096, 0), i32[].filled(4096, 0), i32[].filled(4096, 0), string[].filled(4096, ""), 0,
-               i32[].filled(4096, 0), i32[].filled(4096, 0), i32[].filled(4096, 0), 0,
+               i32[].filled(4096, 0), i32[].filled(4096, 0), i32[].filled(4096, 0), string[].filled(4096, ""),
+               string[].filled(4096, ""), 0,
+               i32[].filled(4096, 0), i32[].filled(4096, 0), i32[].filled(4096, 0), string[].filled(4096, ""),
+               string[].filled(4096, ""), 0,
                bool[].filled(4096, false), 0 - 1, B.create(), false, false, 0 - 1,
                i32[].filled(16384, 0), i32[].filled(4096, 0), u8[][].filled(0, u8[]()), Lexed?[](),
                Decl[](), i32[](), null, null, 0 - 1, 0 - 1, 0 - 1, i32[](), 0,
@@ -5535,21 +5622,44 @@ export string lambdaReportLinked(string[] paths, string[] sources, Res res, stri
  * lambda, it may be one of the *outer* lambda's captures instead — which is what transitive capture
  * means in the emitter: the outer carries the name so that it has one to hand to the inner.
  */
-void emitExprName(B fb, u8[] src, Lexed lexed, Env env, string name, string ty) {
-  // **The cell itself, not what is in it.** This builds the capture record, and the point of the
-  // record is that both sides hold the *same* cell — reading through it here would copy the value and
-  // give by-value capture, which is what the write gate used to exist to prevent.
+void emitCapture(B fb, Env env, i32 li, i32 c) {
+  string name = env.capNames[li][c];
+  // **The cell itself, not what is in it**, for a capture that has one. This builds the capture record,
+  // and the point of the record is that both sides hold the *same* cell — reading through it here would
+  // copy the value, which is right only for a name nothing assigns.
   i32 outerCap = env.captureAt(env.emittingLambda, name);
   if (outerCap >= 0) {
     fb.byte(32); fb.u32leb(0);
     fb.byte(251); fb.u32leb(2);
     fb.u32leb(env.structType(captureStructName(env.emittingLambda)));
     fb.u32leb(outerCap);
+    if (env.capCells[env.emittingLambda][outerCap] && !env.capCells[li][c]) { emitUncell(fb, env, env.capTypes[li][c]); }
     return;
   }
   i32 at = env.localAt(name);
-  if (at >= 0) { fb.byte(32); fb.u32leb(at); return; }
+  if (at >= 0) {
+    fb.byte(32); fb.u32leb(at);
+    if (env.localIsCell(at) && !env.capCells[li][c]) { emitUncell(fb, env, env.localTypes[at]); }
+    return;
+  }
   env.declineFor("a captured name this emitter could not find: " + name);
+}
+
+/** The cell on the stack to the value in it. */
+void emitUncell(B fb, Env env, string ty) {
+  fb.byte(251); fb.u32leb(2);                     // struct.get
+  fb.u32leb(env.structType(cellStructName(ty)));
+  fb.u32leb(0);
+}
+
+/**
+ * Whether the capture `c` of the lambda being emitted has a cell to write to, declining the module if not: every
+ * write is seen by the walk, so one that was not would be a write lost.
+ */
+bool captureWritable(Env env, i32 c) {
+  if (env.capCells[env.emittingLambda][c]) { return true; }
+  env.declineFor("a write to `" + env.capNames[env.emittingLambda][c] + "`, which was captured as never written");
+  return false;
 }
 
 /**
@@ -5599,13 +5709,10 @@ bool emitNameValue(B fb, u8[] src, Lexed lexed, Env env, string nm) {
   if (capIx >= 0 && env.capTypes[env.emittingLambda][capIx] == "void") { return true; }
   if (capIx >= 0) {
     fb.byte(32); fb.u32leb(0);                    // local.get 0 — the capture struct
-    fb.byte(251); fb.u32leb(2);                   // struct.get — the cell
+    fb.byte(251); fb.u32leb(2);                   // struct.get — the value, or the cell it is in
     fb.u32leb(env.structType(captureStructName(env.emittingLambda)));
     fb.u32leb(capIx);
-    fb.byte(251); fb.u32leb(2);                   // struct.get — the value in it
-    fb.u32leb(env.structType(cellStructName(
-      env.capTypes[env.emittingLambda][capIx])));
-    fb.u32leb(0);
+    if (env.capCells[env.emittingLambda][capIx]) { emitUncell(fb, env, env.capTypes[env.emittingLambda][capIx]); }
     return true;
   }
   i32 at = env.localAt(nm);
@@ -5616,11 +5723,7 @@ bool emitNameValue(B fb, u8[] src, Lexed lexed, Env env, string nm) {
   fb.byte(32);
   fb.u32leb(at);
   // A promoted local's slot holds the cell, so reading the name means reading through it.
-  if (env.localIsCell(at)) {
-    fb.byte(251); fb.u32leb(2);
-    fb.u32leb(env.structType(cellStructName(env.localTypes[at])));
-    fb.u32leb(0);
-  }
+  if (env.localIsCell(at)) { emitUncell(fb, env, env.localTypes[at]); }
   return true;
 }
 
@@ -6516,14 +6619,16 @@ Front frontOfRawIn(u8[] src, i32 entryDecls, i32[] starts, i32[] edges, string[]
       if (env.fieldCount >= env.fieldNames.len()) { env.ranOut("struct fields"); break; }
       env.fieldOwners[env.fieldCount] = cname;
       env.fieldNames[env.fieldCount] = env.capNames[li][c];
-      // **The cell, not the value** — which is the whole of reference semantics: the lambda and the
-      // enclosing function hold the same one-field struct, so a write through either is seen by both.
-      env.fieldTypes[env.fieldCount] = cellStructName(env.capTypes[li][c]);
+      // **The cell, not the value**, for a name anything writes — which is the whole of reference
+      // semantics: the lambda and the enclosing function hold the same one-field struct, so a write
+      // through either is seen by both. The rest are the values themselves.
+      env.fieldTypes[env.fieldCount] = env.capCells[li][c] ? cellStructName(env.capTypes[li][c]) : env.capTypes[li][c];
       env.fieldNullable[env.fieldCount] = false;
       fieldAdded(env);
     }
     // The cell struct for each captured type, registered once.
     for (i32 c = 0; c < env.lambdaCapCount[li]; c++) {
+      if (!env.capCells[li][c]) { continue; }
       string cellName = cellStructName(env.capTypes[li][c]);
       if (env.structType(cellName) >= 0) { continue; }
       if (env.structCount >= env.structNames.len()) { env.ranOut("structs"); break; }
@@ -9576,13 +9681,13 @@ void emitTagOf(B fb, Env env, i32 subj, string en) {
  * captured by a lambda. Keyed by the binding's own token, as `walkBindingAt` records it: several such
  * names come from one statement, and a statement's position would make them one declaration.
  */
-bool bindingPromoted(Env env, Lexed lexed, i32 tok) {
-  return env.isPromoted(lexed.tokens[tok * tokenStride() + 3], lexed.tokens[tok * tokenStride() + 4]);
+bool bindingPromoted(Env env, u8[] src, Lexed lexed, i32 tok) {
+  return env.isPromoted(lexed.tokens[tok * tokenStride() + 3], lexed.tokens[tok * tokenStride() + 4], tokenTextOf(src, lexed, tok));
 }
 
 /** The value on the stack into local `at` — through a fresh cell when the binding at `tok` is captured. */
-void setBinding(B fb, Env env, Lexed lexed, i32 tok, i32 at) {
-  if (bindingPromoted(env, lexed, tok)) {
+void setBinding(B fb, Env env, u8[] src, Lexed lexed, i32 tok, i32 at) {
+  if (bindingPromoted(env, src, lexed, tok)) {
     fb.byte(251); fb.u32leb(0);                   // struct.new $cell$T
     fb.u32leb(env.structType(cellStructName(env.localTypes[at])));
     if (at < env.localCell.len()) { env.localCell[at] = true; }
@@ -9664,7 +9769,7 @@ void emitArmNames(B fb, u8[] src, Lexed lexed, Env env, i32 subj, string vn, i32
     fb.u32leb(2);
     fb.u32leb(env.structType(en));
     fb.u32leb(env.variantSlot[vi] + b);
-    setBinding(fb, env, lexed, bindingToks[b], at);
+    setBinding(fb, env, src, lexed, bindingToks[b], at);
   }
   // **Narrowing is a binding, not a retyping** — the spec says so, and it is also the only version
   // this emitter could implement: the subject keeps its wasm type either way, and what the arm needs
@@ -9752,7 +9857,7 @@ void emitMatches(B fb, u8[] src, Lexed lexed, Env env, Pattern pat, Expr subject
   for (i32 b = 0; b < pat.slotNames.len(); b++) {
     if (pat.slotNames[b] < 0 || tokenTextOf(src, lexed, pat.slotNames[b]) == "_") { continue; }
     readPayload(fb, env, subj, owner, env.variantSlot[vi] + b);
-    setBinding(fb, env, lexed, pat.slotNames[b], at);
+    setBinding(fb, env, src, lexed, pat.slotNames[b], at);
     at = at + 1;
   }
   fb.byte(11);
@@ -10546,7 +10651,7 @@ void emitStmtIn(B fb, u8[] src, Lexed lexed, Env env, Stmt s) {
       // position — so the value just emitted goes straight into a one-field struct and the slot holds
       // that. Everything else about the local is unchanged, including its type as far as every
       // expression naming it is concerned.
-      bool cell = env.isPromoted(s.line, s.col);
+      bool cell = env.isPromoted(s.line, s.col, tokenTextOf(src, lexed, nameTok));
       if (cell) {
         fb.byte(251); fb.u32leb(0);                   // struct.new $cell$T
         fb.u32leb(env.structType(cellStructName(vt)));
@@ -10674,6 +10779,7 @@ void emitStmtIn(B fb, u8[] src, Lexed lexed, Env env, Stmt s) {
           // the enclosing side already had reference semantics.
           i32 wcap = env.captureAt(env.emittingLambda, name);
           if (wcap >= 0) {
+            if (!captureWritable(env, wcap)) { return; }
             string wty = env.capTypes[env.emittingLambda][wcap];
             i32 wk = lexed.tokens[op * tokenStride()];
             fb.byte(32); fb.u32leb(0);                  // the capture record
@@ -10928,6 +11034,7 @@ void emitStmtIn(B fb, u8[] src, Lexed lexed, Env env, Stmt s) {
           // nothing, so a captured counter stayed put while every other mutation worked.
           i32 icap = env.captureAt(env.emittingLambda, tokenTextOf(src, lexed, tok));
           if (icap >= 0) {
+            if (!captureWritable(env, icap)) { return; }
             string ity = env.capTypes[env.emittingLambda][icap];
             i32 capT = env.structType(captureStructName(env.emittingLambda));
             i32 cellT = env.structType(cellStructName(ity));
@@ -11140,7 +11247,7 @@ void emitForIn(B fb, u8[] src, Lexed lexed, Env env, Ty? elemTy, i32 nameTok, Ex
     fb.byte(33); fb.u32leb(gen);
     env.addLocal(tokenTextOf(src, lexed, nameTok), et);
     i32 gx = env.localCount - 1;
-    bool gcell = et != "void" && env.isPromoted(line, col);
+    bool gcell = et != "void" && env.isPromoted(line, col, tokenTextOf(src, lexed, nameTok));
     if (gcell && gx < env.localCell.len()) { env.localCell[gx] = true; }
     i32 savedGB = env.breakAt;
     i32 savedGC = env.continueAt;
@@ -11193,7 +11300,7 @@ void emitForIn(B fb, u8[] src, Lexed lexed, Env env, Ty? elemTy, i32 nameTok, Ex
   i32 x = env.localCount - 1;
   // **A captured loop variable is a fresh cell each time round**, so each lambda keeps the element of
   // its own iteration — the same per-declaration cell a captured `var` in the body gets.
-  bool xcell = env.isPromoted(line, col);
+  bool xcell = env.isPromoted(line, col, tokenTextOf(src, lexed, nameTok));
   if (xcell && x < env.localCell.len()) { env.localCell[x] = true; }
 
   i32 savedB = env.breakAt;
@@ -11301,6 +11408,7 @@ void emitIncrExpr(B fb, u8[] src, Lexed lexed, Env env, Lvalue rawTarget, i32 op
         env.declineFor("`" + nm + "`, which is incremented here and is not a local this emitter can find");
         return;
       }
+      if (icap >= 0 && !captureWritable(env, icap)) { return; }
       if (icap >= 0 || env.localIsCell(at)) {
         string ct = icap >= 0 ? env.capTypes[env.emittingLambda][icap] : env.localTypes[at];
         string cellName = cellStructName(ct);
@@ -11524,7 +11632,7 @@ void emitExprAt(B fb, u8[] src, Lexed lexed, Env env, Expr e, string want) {
         fb.byte(210);                                   // ref.func <bound wrapper>
         fb.u32leb(env.boundAt + env.lambdaFirst + li);
         for (i32 c = 0; c < env.lambdaCapCount[li]; c++) {
-          emitExprName(fb, src, lexed, env, env.capNames[li][c], env.capTypes[li][c]);
+          emitCapture(fb, env, li, c);
         }
         fb.byte(251); fb.u32leb(0);                     // struct.new — the capture record
         fb.u32leb(env.structType(captureStructName(li)));
@@ -13540,7 +13648,7 @@ void emitBindingFrom(B fb, u8[] src, Lexed lexed, Env env, TupleBinding b, strin
     }
     string lt = kid.type is null ? ms[i] : typeOfTyName(env, src, lexed, kid.type!);
     env.addLocal(tokenTextOf(src, lexed, kid.nameTok), lt);
-    setBinding(fb, env, lexed, kid.nameTok, env.localCount - 1);
+    setBinding(fb, env, src, lexed, kid.nameTok, env.localCount - 1);
   }
 }
 
@@ -14248,15 +14356,6 @@ void findLambdas(Env env, u8[] src, Lexed lexed, Stmt[] body, string ret) {
  *
  * `ret` is the enclosing function's return type, which is what a `return` inside it wants.
  */
-/** Mark every lambda from `first` on whose captures include a name this function assigns. */
-void markWritingLambdas(Env env, i32 first) {
-  for (i32 li = first; li < env.lambdaCount; li++) {
-    for (i32 c = 0; c < env.lambdaCapCount[li]; c++) {
-      if (env.isAssigned(env.capNames[li][c])) { env.lambdaWrites[li] = true; }
-    }
-  }
-}
-
 void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
   // **Idempotent.** `emitModule` takes its `Env` from `frontOf`, so a call in both places counted
   // every lambda twice — and a doubled count is the worst possible failure here, because it sizes
@@ -14276,25 +14375,23 @@ void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
       // move the `Var` arm makes one scope down. `issues/lang/0142` is where the enumeration that
       // found it is recorded.
       StaticDecl(nameTok, type, init, exported): {
-        env.walkCount = 0;
-        env.assignedCount = 0;
+        env.startWalk();
         env.walkFuncLine = lexedLine(lexed, nameTok);
         env.walkFuncCol = lexedCol(lexed, nameTok);
         findLambdasExpr(env, src, lexed, init, typeOfTyName(env, src, lexed, type));
+        env.settleCaptures();
       }
       Func(nameTok, returnType, params, body, exported, typeParams, isAsync): {
         if (typeParams.len() == 0) {
-          env.walkCount = 0;
-          env.assignedCount = 0;
+          env.startWalk();
           env.walkFuncLine = lexedLine(lexed, nameTok);
           env.walkFuncCol = lexedCol(lexed, nameTok);
-          i32 first = env.lambdaCount;
           for (i32 i = 0; i < params.len(); i++) {
             env.walkDeclare(tokenTextOf(src, lexed, params[i].nameTok),
                             typeOfTyName(env, src, lexed, params[i].type));
           }
           findLambdas(env, src, lexed, body, typeOfTyName(env, src, lexed, returnType));
-          markWritingLambdas(env, first);
+          env.settleCaptures();
         }
       }
       StructDecl(nameTok, parentTok, fields, methods, exported, isConst, typeParams): {
@@ -14315,11 +14412,9 @@ void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
           for (i32 m = 0; m < methods.len(); m++) {
             // A method with letters of its own records its lambdas per instance, where they resolve.
             if (methods[m].typeParams.len() > 0) { continue; }
-            env.walkCount = 0;
-            env.assignedCount = 0;
+            env.startWalk();
             env.walkFuncLine = lexedLine(lexed, methods[m].nameTok);
             env.walkFuncCol = lexedCol(lexed, methods[m].nameTok);
-            i32 mfirst = env.lambdaCount;
             // **The receiver is a local called `this`**, and the walk has to know it or a lambda
             // reading `this.v` captures nothing: the hoisted function then has no receiver to read
             // and emits no value at all, which wasm rejects as an empty return. It was invisible
@@ -14331,7 +14426,7 @@ void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
             }
             findLambdas(env, src, lexed, methods[m].body,
                         typeOfTyName(env, src, lexed, methods[m].returnType));
-            markWritingLambdas(env, mfirst);
+            env.settleCaptures();
           }
         }
       }
@@ -14344,11 +14439,9 @@ void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
           for (i32 m = 0; m < methods.len(); m++) {
             // A method with letters of its own records its lambdas per instance, where they resolve.
             if (methods[m].typeParams.len() > 0) { continue; }
-            env.walkCount = 0;
-            env.assignedCount = 0;
+            env.startWalk();
             env.walkFuncLine = lexedLine(lexed, methods[m].nameTok);
             env.walkFuncCol = lexedCol(lexed, methods[m].nameTok);
-            i32 mfirst = env.lambdaCount;
             // **The receiver is a local called `this`**, and the walk has to know it or a lambda
             // reading `this.v` captures nothing: the hoisted function then has no receiver to read
             // and emits no value at all, which wasm rejects as an empty return. It was invisible
@@ -14360,7 +14453,7 @@ void findLambdasInProgram(Env env, u8[] src, Lexed lexed, Program prog) {
             }
             findLambdas(env, src, lexed, methods[m].body,
                         typeOfTyName(env, src, lexed, methods[m].returnType));
-            markWritingLambdas(env, mfirst);
+            env.settleCaptures();
           }
         }
       }
@@ -14556,11 +14649,9 @@ void findLambdasInMethodInstance(Env env, u8[] src, Lexed lexed, Program prog, i
           i32 opushed = pushOwnerSub(env, src, lexed, typeParams, ownerInst, tmpl);
           i32 mpushed = pushOwnSub(env, src, lexed, methods[m], env.instName[i], of, mname);
           env.curInst = env.instName[i];
-          env.walkCount = 0;
-          env.assignedCount = 0;
+          env.startWalk();
           env.walkFuncLine = lexedLine(lexed, methods[m].nameTok);
           env.walkFuncCol = lexedCol(lexed, methods[m].nameTok);
-          i32 mfirst = env.lambdaCount;
           if (methods[m].hasThis) { env.walkDeclare("this", ownerInst); }
           for (i32 pi = 0; pi < methods[m].params.len(); pi++) {
             env.walkDeclare(tokenTextOf(src, lexed, methods[m].params[pi].nameTok),
@@ -14568,7 +14659,7 @@ void findLambdasInMethodInstance(Env env, u8[] src, Lexed lexed, Program prog, i
           }
           findLambdas(env, src, lexed, methods[m].body,
                       typeOfTyName(env, src, lexed, methods[m].returnType));
-          markWritingLambdas(env, mfirst);
+          env.settleCaptures();
           popSubstitutionInner(env, mpushed);
           popSubstitution(env, opushed);
         }
@@ -14600,17 +14691,15 @@ void findLambdasInInstances(Env env, u8[] src, Lexed lexed, Program prog) {
           if (typeParams.len() == 0) { continue; }
           if (genericFuncKey(env, src, lexed, d, tokenTextOf(src, lexed, nameTok)) != env.instOf[ii]) { continue; }
           i32 pushed = pushSubstitution(env, src, lexed, typeParams, env.instName[ii], env.instOf[ii]);
-          env.walkCount = 0;
-          env.assignedCount = 0;
+          env.startWalk();
           env.walkFuncLine = lexedLine(lexed, nameTok);
           env.walkFuncCol = lexedCol(lexed, nameTok);
-          i32 first = env.lambdaCount;
           for (i32 i = 0; i < params.len(); i++) {
             env.walkDeclare(tokenTextOf(src, lexed, params[i].nameTok),
                             typeOfTyName(env, src, lexed, params[i].type));
           }
           findLambdas(env, src, lexed, body, typeOfTyName(env, src, lexed, returnType));
-          markWritingLambdas(env, first);
+          env.settleCaptures();
           popSubstitution(env, pushed);
         }
         StructDecl(nameTok, parentTok, fields, methods, exported, isConst, typeParams): {
@@ -14623,11 +14712,9 @@ void findLambdasInInstances(Env env, u8[] src, Lexed lexed, Program prog) {
             // here captures a value still typed `U` — and the cell struct built for that capture is
             // what `writeValType` then cannot write. `issues/lang/0277b`.
             if (methods[m].typeParams.len() > 0) { continue; }
-            env.walkCount = 0;
-            env.assignedCount = 0;
+            env.startWalk();
             env.walkFuncLine = lexedLine(lexed, methods[m].nameTok);
             env.walkFuncCol = lexedCol(lexed, methods[m].nameTok);
-            i32 mfirst = env.lambdaCount;
             // **The receiver is a local called `this`**, and the walk has to know it or a lambda
             // reading `this.v` captures nothing: the hoisted function then has no receiver to read
             // and emits no value at all, which wasm rejects as an empty return. It was invisible
@@ -14639,7 +14726,7 @@ void findLambdasInInstances(Env env, u8[] src, Lexed lexed, Program prog) {
             }
             findLambdas(env, src, lexed, methods[m].body,
                         typeOfTyName(env, src, lexed, methods[m].returnType));
-            markWritingLambdas(env, mfirst);
+            env.settleCaptures();
           }
           popSubstitution(env, pushed);
         }
@@ -14653,11 +14740,9 @@ void findLambdasInInstances(Env env, u8[] src, Lexed lexed, Program prog) {
             // here captures a value still typed `U` — and the cell struct built for that capture is
             // what `writeValType` then cannot write. `issues/lang/0277b`.
             if (methods[m].typeParams.len() > 0) { continue; }
-            env.walkCount = 0;
-            env.assignedCount = 0;
+            env.startWalk();
             env.walkFuncLine = lexedLine(lexed, methods[m].nameTok);
             env.walkFuncCol = lexedCol(lexed, methods[m].nameTok);
-            i32 mfirst = env.lambdaCount;
             // **The receiver is a local called `this`**, and the walk has to know it or a lambda
             // reading `this.v` captures nothing: the hoisted function then has no receiver to read
             // and emits no value at all, which wasm rejects as an empty return. It was invisible
@@ -14669,7 +14754,7 @@ void findLambdasInInstances(Env env, u8[] src, Lexed lexed, Program prog) {
             }
             findLambdas(env, src, lexed, methods[m].body,
                         typeOfTyName(env, src, lexed, methods[m].returnType));
-            markWritingLambdas(env, mfirst);
+            env.settleCaptures();
           }
           popSubstitution(env, pushed);
         }
@@ -14716,17 +14801,17 @@ void findLambdasStmt(Env env, u8[] src, Lexed lexed, Stmt s, string ret) {
     // exist yet. This is the position that was left guessing: `g = () => 2;` had no wanted type, so
     // the lambda got no signature and the module declined.
     Assign(target, op, rhs): {
-      findLambdasLv(env, src, lexed, target, ret);
+      findLambdasLv(env, src, lexed, target, ret, true);
       findLambdasExpr(env, src, lexed, rhs, walkLvType(env, src, lexed, target));
     }
-    IncrStmt(target, op): { findLambdasLv(env, src, lexed, target, ret); }
+    IncrStmt(target, op): { findLambdasLv(env, src, lexed, target, ret, true); }
     Destructure(whole, pattern, init): {
       string dt = destructuredTypeE(src, lexed, env, whole, pattern, init);
       findLambdasExpr(env, src, lexed, init, dt);
       declareBindingE(src, lexed, env, pattern, dt, s.line, s.col);
     }
     TupleAssign(targets, rhs): {
-      for (i32 i = 0; i < targets.len(); i++) { findLambdasLv(env, src, lexed, targets[i], ret); }
+      for (i32 i = 0; i < targets.len(); i++) { findLambdasLv(env, src, lexed, targets[i], ret, true); }
       findLambdasExpr(env, src, lexed, rhs, "");
     }
     If(cond, then, els): {
@@ -14865,21 +14950,25 @@ string pendingInstanceFieldType(Env env, u8[] src, Lexed lexed, string inst, str
   return out == " " ? "" : out;
 }
 
-void findLambdasLv(Env env, u8[] src, Lexed lexed, Lvalue lv, string ret) {
+/**
+ * An assignment's target. `written` while what is being assigned is the name itself: `x.f = 1` and `x[0] = 1`
+ * write to what `x` holds, which a lambda's copy of `x` holds too.
+ */
+void findLambdasLv(Env env, u8[] src, Lexed lexed, Lvalue lv, string ret, bool written) {
   match (lv.kind) {
     // Assigning to a captured name captures it as surely as reading it does — more so, since
     // reference semantics is what makes the write visible outside.
     LIdent(tok): {
       string an = tokenTextOf(src, lexed, tok);
       env.noteRead(an);
-      env.noteAssigned(an);
+      if (written) { env.noteAssigned(an); }
     }
-    LField(base, nameTok): { findLambdasLv(env, src, lexed, base, ret); }
+    LField(base, nameTok): { findLambdasLv(env, src, lexed, base, ret, false); }
     LIndex(base, index): {
-      findLambdasLv(env, src, lexed, base, ret);
+      findLambdasLv(env, src, lexed, base, ret, false);
       findLambdasExpr(env, src, lexed, index, "i32");
     }
-    LUnwrap(base): { findLambdasLv(env, src, lexed, base, ret); }
+    LUnwrap(base): { findLambdasLv(env, src, lexed, base, ret, written); }
   }
 }
 
@@ -15073,7 +15162,7 @@ void findLambdasExpr(Env env, u8[] src, Lexed lexed, Expr e, string want) {
     // rebuilding it from the parameters keeps the hoisted function's type and the pair's type the
     // same string by construction.
     Lambda(params, lbody, lamAsync): {
-      if (env.lambdaCount >= env.lambdaParams.len() || env.lambdaCount >= env.lambdaWrites.len()
+      if (env.lambdaCount >= env.lambdaParams.len() || env.lambdaCount >= env.capCells.len()
           || env.lambdaCount >= env.lambdaCapCount.len()) {
         env.ranOut("lambdas in one module");
         return;
@@ -15432,7 +15521,7 @@ void findLambdasExpr(Env env, u8[] src, Lexed lexed, Expr e, string want) {
                         isStruct ? env.fieldType(cname, tokenTextOf(src, lexed, named[i].nameTok)) : "");
       }
     }
-    Incr(target, op, prefix): { findLambdasLv(env, src, lexed, target, ""); }
+    Incr(target, op, prefix): { findLambdasLv(env, src, lexed, target, "", true); }
     TupleLit(elements): {
       string[] lms = tupleMembers(want);
       for (i32 i = 0; i < elements.len(); i++) {
