@@ -1,0 +1,4 @@
+// expect: refused
+// why: `never(3)` names the built-in type, not the function declared with that name, and a built-in type cannot be called
+i32 never(i32 a) { return a; }
+export i32 f() { return never(3); }
