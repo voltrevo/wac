@@ -43,16 +43,14 @@ string freshScratch(T t, Env env, Files fs, string name) {
   return dir;
 }
 
-static string GREET = "packages/platform/example/greet.wac";
-
-string build(Procs procs, string entry, string out, string target) {
+string build(Procs procs, string out, string target) {
   auto rRan = flatten(procs.exec("deno", [
-             "run", "-A", "packages/platform/build.ts", entry,
+             "run", "-A", "packages/platform/build.ts", "packages/platform/example/greet.wac",
              "--allow-net", "--target", target, "-o", out
     ], u8[](), ChildEnv.inherited(), Launch.plain()).wait());
   Exec? r = rRan.ok();
   if ((r is null) || r!.status != 0) {
-    return "\{entry} for \{target} did not build: \{string.fromBytes(r!.stderr)}";
+    return "greet.wac for \{target} did not build: \{string.fromBytes(r!.stderr)}";
   }
   return "";
 }
@@ -265,7 +263,7 @@ export string test_a_wac_server_on_node_says_the_same_as_one_on_deno_to_a_real_c
   string dir = freshScratch(t, env, fs, "greet");
   string denoOut = "\{dir}/greet-deno";
   string nodeOut = "\{dir}/greet-node";
-  string why = build(procs, GREET, denoOut, "deno") + build(procs, GREET, nodeOut, "node");
+  string why = build(procs, denoOut, "deno") + build(procs, nodeOut, "node");
   t.eqStr(why, "", "greet built for both runtimes");
   if (why != "") { return t.report(); }
 
@@ -316,7 +314,7 @@ export string test_and_a_loopback_bind_on_node_is_a_loopback_bind_not_every_inte
   }
   string dir = freshScratch(t, env, fs, "bind");
   string nodeOut = "\{dir}/greet-node";
-  string why = build(procs, GREET, nodeOut, "node");
+  string why = build(procs, nodeOut, "node");
   t.eqStr(why, "", "greet built for node");
   if (why != "") { return t.report(); }
 
@@ -390,60 +388,6 @@ export string test_and_a_loopback_bind_on_node_is_a_loopback_bind_not_every_inte
   fs.remove(dir, true).wait();
   return t.report();
 }
-
-/**
- * **A small send goes out when it is made.**
- *
- * With Nagle's algorithm on, as Node leaves it, the second of two small sends waits for the first to be acknowledged,
- * and the other end puts that off for up to 40 ms: forty of these exchanges took a second and a half. The kernel
- * acknowledges the first few of a connection at once, so those are not counted, and the middle one of the rest is asked
- * about, so that a busy machine being slow a few times does not fail this.
- */
-export async string test_two_small_sends_in_a_row_do_not_wait_for_each_other(Sys sys) {
-  T t = T.create();
-  if (!haveNode(sys.procs())) {
-    sys.stderr().line("node_net: skipped — no node on this machine");
-    return t.report();
-  }
-  string dir = freshScratch(t, sys.env(), sys.files(), "smallsends");
-  string nodeOut = "\{dir}/smallsends-node";
-  string why = build(sys.procs(), "packages/platform/test/wac/smallsends_probe.wac", nodeOut, "node");
-  t.eqStr(why, "", "the probe built for node");
-  if (why != "") { return t.report(); }
-  Server s = start(sys.procs(), dir, "node", "node", [nodeOut]);
-  t.eqStr(s.error, "", "node started");
-  i32 port = s.error == "" ? waitForPort(sys.clock(), sys.files(), s, 30000) : -1;
-  t.isTrue(port > 0, "the server said its port: \{readOr(sys.files(), s.log, "")}");
-  if (port > 0) {
-    Socket c = (await sys.net().connect("127.0.0.1", port)).unwrap();
-    i64[] took = i64[].filled(ROUNDS, 0 as i64);
-    bool whole = true;
-    for (i32 round = 0; round < WARM + ROUNDS && whole; round++) {
-      i64 from = (await sys.clock().monotonicNanos()).unwrap();
-      await c.send("?".toBytes());
-      i32 heard = 0;
-      while (heard < 2 && whole) {
-        match ((await c.recv()).unwrap()) {
-          Data(bytes): { heard += bytes.len(); }
-          default: { whole = false; }
-        }
-      }
-      if (round >= WARM) { took[round - WARM] = (await sys.clock().monotonicNanos()).unwrap() - from; }
-    }
-    t.isTrue(whole, "every answer came whole");
-    i32 late = 0;
-    for (i64 ns in took) { if (ns > 20000000 as i64) { late++; } }
-    t.isTrue(late < ROUNDS / 2, "\{late} of \{ROUNDS} answers were held back for 20 ms or more");
-    c.close();
-  }
-  kill(sys.clock(), sys.files(), sys.procs(), s);
-  await sys.files().remove(dir, true);
-  return t.report();
-}
-
-/** Exchanges the kernel acknowledges at once, whatever the setting, and those that are timed after them. */
-static i32 WARM = 20;
-static i32 ROUNDS = 40;
 
 string[] linesOf(string text) {
   u8[] b = text.toBytes();

@@ -512,7 +512,7 @@ export function denoWorld(opts: DenoWorldOptions = {}): Handlers {
   // closed must never come back as a different connection, which is the kind of bug that
   // shows up as one request's answer arriving on another's socket.
   const sockets = new Map<number, Deno.Conn>();
-  const listeners = new Map<number, Deno.Listener>();
+  const listeners = new Map<number, Deno.TcpListener>();
   // Its own map, because a datagram socket is neither: nothing connects to it and nothing is
   // accepted from it, and `recv` on one would have no peer to report. design/system 0007.
   const datagrams = new Map<number, Deno.DatagramConn>();
@@ -860,6 +860,7 @@ export function denoWorld(opts: DenoWorldOptions = {}): Handlers {
         // was. Without this the resolver saw a plain `Error` and answered `FAULT_OTHER`.
         throw new Faulted(netFault(e), e instanceof Error ? e.message : String(e));
       }
+      conn.setNoDelay(true); // As in `OP.ACCEPT`.
       const h = nextHandle++;
       sockets.set(h, conn);
       return withPeer(h, "", localPort(conn.localAddr));
@@ -885,6 +886,10 @@ export function denoWorld(opts: DenoWorldOptions = {}): Handlers {
       const l = listeners.get(readI32le(p));
       if (l === undefined) throw new Error("not a listening socket");
       const conn = await l.accept();
+      // **What a program sends goes at once.** Left alone, a system keeps a small message back while the
+      // one before it is unacknowledged, and the other end may put that off for 40 ms: a program that
+      // sends something small many times a second has it arrive late and several at a time.
+      conn.setNoDelay(true);
       const h = nextHandle++;
       sockets.set(h, conn);
       // The peer's address travels with the handle, so a server can log it, rate-limit by it, or

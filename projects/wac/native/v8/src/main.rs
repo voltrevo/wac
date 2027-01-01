@@ -784,7 +784,7 @@ struct HostState {
     /// leaves it blocked in `recv_from`. It then takes the *next* datagram, which was nothing to do
     /// with the abandoned call. Discarding it loses a packet the peer will not send again, which is
     /// `issues/system/0207`; this is where it waits for the next reader instead. Cleared with the
-    /// socket, since a handle is reused.
+    /// socket, which nothing can read any more.
     datagrams: Arc<std::sync::Mutex<HashMap<i32, std::collections::VecDeque<Answer>>>>,
     /// Stream bytes a reader took for a ticket nobody claimed — the same idea as `datagrams`, for
     /// the resource it was never applied to. `issues/system/0307b`.
@@ -814,7 +814,10 @@ struct HostState {
     /// be unblocked by cancelling its ticket, and `clock().within(sock.receive(), 10)` on an idle socket left a blocked
     /// thread and a descriptor behind every ten milliseconds — 440 a second, measured by wac-kps (`issues/system/0379d`).
     rx_waiting: Arc<std::sync::Mutex<HashMap<i32, std::collections::VecDeque<i32>>>>,
-    next_handle: i32,
+    /// The next key of `sockets`. **One counter for every thread, and a number is given once**: `accept` takes its handle
+    /// on a worker thread, and counted the open ones instead until 2026-12-29, so a connection accepted after another
+    /// had closed was given the handle of one still open and took its place.
+    next_handle: Arc<std::sync::atomic::AtomicI32>,
     /// Standard output and standard error, once `closeOutput` has ended them: a write after it is refused.
     out_closed: [bool; 2],
 }
@@ -1384,7 +1387,7 @@ fn run_as_with(m: &Manifest, wasm: &[u8], manifest_text: &str, as_child: AsChild
             rx_waiting: Arc::new(std::sync::Mutex::new(HashMap::new())),
             // Above `STDIN_HANDLE` and `PARENT_FS_HANDLE`: wac reserves those two numbers as
             // channels, and this counter used to collide with the second of them — 0148.
-            next_handle: FIRST_FREE_HANDLE,
+            next_handle: Arc::new(std::sync::atomic::AtomicI32::new(FIRST_FREE_HANDLE)),
             out_closed: [false, false],
         })
     });
@@ -2417,17 +2420,14 @@ fn close_socket(handle: i32) {
             if let Some(feed) = st.child_feeds.get(&handle) {
                 feed.finish();
             }
-            // **And any bytes parked for it**, for the reason given a few lines down about
-            // a leftover datagram: the handle is reused, so what `0307b` set aside for this
-            // socket would be handed to the next one to take the number.
+            // **And any bytes `0307b` parked for it**: a handle is never given twice, so nothing
+            // could ever take them.
             st.pushback.lock().unwrap().remove(&handle);
             // **The child's handle stays in `child_exits`.** Its status is still worth
             // asking for — a parent that stops a child and wants to know it is gone asks
             // `exitCode` next — which is the wasmtime host's rule and the JavaScript hosts'.
             //
-            // **And anything parked for it.** A handle is reused, so a datagram left over
-            // from a closed socket would be answered to whatever opens next —
-            // `issues/system/0207` is about not losing packets, not about inventing them.
+            // **And any datagram parked for it**, for the same reason.
             st.datagrams.lock().unwrap().remove(&handle);
         }
     });
@@ -3208,6 +3208,8 @@ fn serve(scope: &mut v8::PinScope, cap: Cap, op: i32, r: &Req) -> Reply {
             } else {
                 match std::net::TcpStream::connect((address.as_str(), port as u16)) {
                     Ok(sk) => {
+                        // What a program sends goes at once: `OP.ACCEPT` in `packages/platform/host/deno.ts`.
+                        let _ = sk.set_nodelay(true);
                         let mine = sk.local_addr().map(|a| a.port() as i32).unwrap_or(0);
                         let handle = keep_socket(Sock::Stream(sk));
                         Answer::Socket(handle, String::new(), String::new(), mine, FAULT_NONE)
@@ -3260,23 +3262,20 @@ fn serve(scope: &mut v8::PinScope, cap: Cap, op: i32, r: &Req) -> Reply {
                 }
             });
             let worker = t.clone();
-            let sockets = HOST.with(|h| h.borrow().as_ref().map(|s| s.sockets.clone()));
+            let sockets = HOST.with(|h| h.borrow().as_ref().map(|s| (s.sockets.clone(), s.next_handle.clone())));
             std::thread::spawn(move || {
                 let a = match listener.accept() {
                     Ok((stream, who)) => {
                         // The address only, without the port it dialled from — `platform.wac` says
                         // why: the client's own port helps nobody and invites parsing.
                         let peer = who.ip().to_string();
+                        // What a program sends goes at once: `OP.ACCEPT` in `packages/platform/host/deno.ts`.
+                        let _ = stream.set_nodelay(true);
                         let port = stream.local_addr().map(|x| x.port() as i32).unwrap_or(0);
-                        // A handle is taken here rather than on the isolate's thread, so the number
-                        // is chosen under the same lock the table is.
                         let handle = match sockets {
-                            Some(ref m) => {
-                                let mut g = m.lock().unwrap();
-                                // Handles from workers start high enough not to race the main
-                                // thread's counter, which only ever hands out small numbers.
-                                let h = 100_000 + g.len() as i32;
-                                g.insert(h, Sock::Stream(stream));
+                            Some((ref m, ref next)) => {
+                                let h = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                m.lock().unwrap().insert(h, Sock::Stream(stream));
                                 h
                             }
                             None => -1,
@@ -4491,10 +4490,9 @@ const FIRST_FREE_HANDLE: i32 = 2;
 /// Take the next handle and record what it names.
 fn keep_socket(sock: Sock) -> i32 {
     HOST.with(|h| {
-        let mut b = h.borrow_mut();
-        let Some(st) = b.as_mut() else { return -1 };
-        let handle = st.next_handle;
-        st.next_handle += 1;
+        let b = h.borrow();
+        let Some(st) = b.as_ref() else { return -1 };
+        let handle = st.next_handle.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         st.sockets.lock().unwrap().insert(handle, sock);
         handle
     })

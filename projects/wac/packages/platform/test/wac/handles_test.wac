@@ -175,16 +175,17 @@ export string test_every_hosts_allocation_counter_starts_at_the_floor_rather_tha
   // The V8 host *does* have a counter, so it is read the same way the JavaScript ones are. It began at
   // the literal 1 — correct for one reserved number, and 0148 for two.
   //
-  // Stated as the property rather than as a list of matches: `next_handle: i32,` is the struct's field
-  // declaration and `next_handle: FIRST_FREE_HANDLE,` is the initialiser, and a check that collected
+  // Stated as the property rather than as a list of matches: `next_handle: Arc<…>,` is the struct's field
+  // declaration and `next_handle: Arc::new(…)` is the initialiser, and a check that collected
   // both spellings was reading the type as if it were a value.
   string v8 = sourceOf(t, fs, "native/v8/src/main.rs");
+  string starts8 = "next_handle: Arc::new(std::sync::atomic::AtomicI32::new(";
   bool fromDigit = false;
   for (i32 d = 0; d <= 9; d++) {
-    if (contains(v8, "next_handle: \{d}")) { fromDigit = true; }
+    if (contains(v8, "\{starts8}\{d}")) { fromDigit = true; }
   }
   t.isFalse(fromDigit, "native/v8 initialises its handle counter from a number — 0148 was the literal 1");
-  t.isTrue(contains(v8, "next_handle: FIRST_FREE_HANDLE,"),
+  t.isTrue(contains(v8, "\{starts8}FIRST_FREE_HANDLE)"),
            "native/v8 does not initialise its handle counter from the shared floor");
   return t.report();
 }

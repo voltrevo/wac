@@ -1,0 +1,128 @@
+// Either side of a WebRTC call: what `test/webrtc_live.test.ts` builds, opens twice and connects. Opened at `#dial` it
+// makes the channel and the offer; at `#hear` it answers whoever calls. What one side has to tell the other is a line
+// in `#out`, and the test types each into the other's box — a server's part, or a QR code's. At `#dial-whole` and
+// `#hear-whole` a side sends one description with its addresses in it, rather than each address as it is found.
+
+import { Listen, Element, ElementEvent, Page, PeerConnection, Rtc, RtcEvent, RtcRoute } from "../src/page.wac";
+import { Result } from "core";
+
+struct Call {
+  Page page;
+  PeerConnection peer;
+  Element out;
+  Element said;
+  bool dials;
+  bool whole;
+  bool told;
+
+  /** A line for the other side: its first word is what it is. */
+  void tell(this, string line) {
+    Element row = this.out.append("li");
+    row.text(line);
+  }
+
+  void note(this, string what) {
+    Element row = this.said.append("li");
+    row.text(what);
+  }
+
+  void failed(this, string what, Result<bool, string> r) {
+    match (r) {
+      Ok(fine): { }
+      Err(why): { this.note(what + " failed: " + why); }
+    }
+  }
+
+  string kind(this) { return this.dials ? "offer" : "answer"; }
+
+  /** Make this side's description, set it, and send it unless it is to have the addresses in it. */
+  async void describe(this) {
+    match (this.dials ? await this.peer.offer() : await this.peer.answer()) {
+      Err(why): { this.note(this.kind() + " failed: " + why); }
+      Ok(sdp): {
+        this.failed("setLocal", await this.peer.setLocal(this.kind(), sdp));
+        if (!this.whole) { this.tell(this.kind() + " " + sdp); return; }
+        // Not for ever: a browser that cannot reach something it asks for its addresses may never say it has them all.
+        await this.page.sleep(1000);
+        await this.tellWhole();
+      }
+    }
+  }
+
+  /** The description with the addresses in it, once. */
+  async void tellWhole(this) {
+    if (this.told) { return; }
+    this.told = true;
+    match (await this.peer.local()) {
+      Ok(sdp): { this.tell(this.kind() + " " + sdp); }
+      Err(why): { this.note("local failed: " + why); }
+    }
+  }
+
+  /** A line the other side sent. */
+  async void hear(this, string line) {
+    i32 at = line.indexOf(" ");
+    string word = line.slice(0, at);
+    string rest = line.slice(at + 1, line.len());
+    if (word == "candidate") { this.failed("addCandidate", await this.peer.addCandidate(rest)); return; }
+    this.failed("setRemote", await this.peer.setRemote(word, rest));
+    if (word == "offer") { await this.describe(); }
+  }
+
+  /** What happens to the connection, until it closes. */
+  async void listen(this) {
+    while (true) {
+      match (await this.peer.next()) {
+        Open(dc): {
+          this.note("open");
+          match (await this.peer.route()) {
+            Ok(r): { this.note("route " + r.local + " " + r.remote + " " + r.protocol); }
+            Err(why): { this.note("route failed: " + why); }
+          }
+          if (this.dials) { this.peer.send(dc, "hello".toBytes()); }
+        }
+        Channel(dc, label): { this.note("channel " + label); }
+        Message(dc, data): {
+          this.note("heard " + string.fromBytes(data));
+          if (!this.dials) { this.peer.send(dc, "hello yourself".toBytes()); }
+        }
+        Candidate(c): {
+          if (!this.whole) { if (c != "") { this.tell("candidate " + c); } }
+          else if (c == "") { await this.tellWhole(); }
+        }
+        State(s): { if (s == "failed") { this.note("failed"); } }
+        Close(dc): { this.note("closed"); return; }
+        Error(dc, why): { this.note("error " + why); }
+        Low(dc, n): { }
+      }
+    }
+  }
+}
+
+export async i32 main(Page page) {
+  string how = page.location();
+  Element root = page.root();
+  Element box = root.append("textarea");
+  box.attr("id", "box");
+  Element out = root.append("ul");
+  out.attr("id", "out");
+  Element said = root.append("ul");
+  said.attr("id", "said");
+  match (await Rtc.of(page.sys)) {
+    Err(why): { said.text(why); }
+    Ok(rtc): {
+      Call call = Call(page, await rtc.peer("{}"), out, said, how.indexOf("dial") == 0, how.indexOf("whole") > 0, false);
+      match (await call.peer.route()) {
+        Ok(r): { call.note("a route before there is a connection"); }
+        Err(why): { call.note("route: " + why); }
+      }
+      box.on("change", Listen.none(), (ElementEvent e) => { call.hear(e.value); });
+      if (call.dials) {
+        await call.peer.channel("talk", "{}");
+        call.describe();
+      }
+      call.listen();
+    }
+  }
+  return 0;
+}

@@ -60,7 +60,7 @@ export { ORIGIN_CAPABILITY, ORIGIN_VERSION, ORIGIN_COUNT, ORIGIN_FETCH, ORIGIN_O
          MESSAGE_TEXT, MESSAGE_BINARY, MESSAGE_CLOSED, Message, Origin, OriginSocket, Reply, RequestParts, requestBytes,
          requestParts } from "./origin.wac";
 // `wac.webrtc`: peer connections and data channels, for a page built with `--grant webrtc`.
-export { WEBRTC_CAPABILITY, Rtc, PeerConnection, RtcEvent } from "./webrtc.wac";
+export { WEBRTC_CAPABILITY, Rtc, PeerConnection, RtcEvent, RtcRoute } from "./webrtc.wac";
 
 
 /** `ElementEvent.mods`: which modifier keys were held. */

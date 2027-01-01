@@ -1,0 +1,92 @@
+// A connection keeps its handle for as long as it is open, on every host.
+//
+// The V8 host numbered an accepted connection by how many handles were open just then. With one closed since, that was
+// the number of a connection still open, whose place in the table the new one took: a server read one client's bytes for
+// another and answered the wrong one. It needed only connections that overlap, and the tests that had two opened both
+// before closing either. Each host runs `ownsocket_probe.wac`, an echo server, for clients that come and go.
+
+import { ChildEnv, Launch, Socket, Sys } from "std";
+import { Vec, flatten } from "core";
+import { T } from "../../../wactest/src/assert.wac";
+import { Daemon, logOf, start, stop, waitForLogWithin } from "../../../wactest/src/daemon.wac";
+
+static string PROBE = "packages/platform/test/wac/ownsocket_probe.wac";
+
+/** What `sock` hears within two seconds of saying `said`. */
+async string heard(Sys sys, Socket sock, string said) {
+  await sock.send(said.toBytes());
+  auto got = await sys.clock().within(sock.recv(), 2000);
+  if (got.isErr()) { return "nothing"; }
+  match (got.ok()!) {
+    Data(bytes): { return string.fromBytes(bytes); }
+    default: { return "the end"; }
+  }
+}
+
+/** The port after `listening on `, up to its full stop. */
+i32 portIn(string log) {
+  i32 port = 0;
+  i32 at = log.indexOf("listening on ") + 13;
+  for (u8 c in log.slice(at, log.len()).toBytes()) {
+    if (c < '0' || c > '9') { break; }
+    port = port * 10 + (c as i32 - '0');
+  }
+  return port;
+}
+
+async Socket dialled(Sys sys, i32 port) { return (await sys.net().connect("127.0.0.1", port)).unwrap(); }
+
+/** Three clients, the least it takes; then six at a time, one leaving and one coming, all of them speaking each round. */
+async void comeAndGo(Sys sys, T t, string host, i32 port) {
+  Socket a = await dialled(sys, port);
+  t.eqStr(await heard(sys, a, "a"), "a", host + ": the first client");
+  Socket b = await dialled(sys, port);
+  t.eqStr(await heard(sys, b, "b"), "b", host + ": the second");
+  a.close();
+  await sys.clock().sleepMillis(200);                     // for the server to close its end
+  Socket c = await dialled(sys, port);
+  t.eqStr(await heard(sys, c, "c"), "c", host + ": a third, once the first has left");
+  t.eqStr(await heard(sys, b, "b again"), "b again", host + ": the second, once the third has come");
+  t.eqStr(await heard(sys, c, "c again"), "c again", host + ": and the third again");
+  b.close();
+  c.close();
+
+  Vec<Socket> here = Vec.create();
+  for (i32 round = 0; round < 30; round++) {
+    if (here.len() == 6) { here.remove(round % 5).close(); }
+    here.push(await dialled(sys, port));
+    for (i32 k = 0; k < here.len(); k++) {
+      string said = "client \{k} in round \{round}";
+      string back = await heard(sys, here.get(k), said);
+      if (back != said) { t.fail(host + ": " + said + " heard " + back); return; }
+    }
+  }
+  for (Socket s in here) { s.close(); }
+}
+
+/** `line` is a server on one host, as the shell runs it. */
+async void onHost(Sys sys, T t, string dir, string host, string line) {
+  string log = dir + "/" + host + ".log";
+  await sys.files().remove(log, false);
+  Daemon d = start(sys.procs(), line, log);
+  if (waitForLogWithin(sys.clock(), sys.files(), d, ".", 30000)) { await comeAndGo(sys, t, host, portIn(logOf(sys.files(), d))); }
+  else { t.fail(host + ": the server did not start: " + logOf(sys.files(), d)); }
+  stop(sys.procs(), d);
+}
+
+export async string test_a_client_hears_only_itself_while_others_come_and_go(Sys sys) {
+  T t = T.create();
+  string dir = flatten(sys.env().cwd().wait()).unwrap() + "/.cache/wac-ownsocket";
+  await sys.files().mkdir(dir, true);
+  await onHost(sys, t, dir, "v8", "native/v8/target/release/wac run --allow-net " + PROBE);
+  if ((await sys.files().stat("native/target/release/wac")).isOk()) {
+    await onHost(sys, t, dir, "wasmtime", "native/target/release/wac run --allow-net " + PROBE);
+  }
+  for (string target in ["deno", "node"]) {
+    string out = dir + "/probe-" + target + ".js";
+    await sys.procs().exec("deno", ["run", "-A", "packages/platform/build.ts", PROBE, "--allow-net", "--target", target, "-o", out],
+                           u8[](), ChildEnv.inherited(), Launch.plain());
+    await onHost(sys, t, dir, target, (target == "deno" ? "deno run -A " : "node ") + out);
+  }
+  return t.report();
+}

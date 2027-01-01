@@ -383,6 +383,8 @@ export struct Element {
   /** Hand this canvas to the worker of the child spawned as `child`, as its surface `key` (`PAGE_SURFACE`). */
   void surfaceFor(this, i32 child, i32 key) {
     this.alive("surfaceFor");
+    // The child's from now on: a surface of this program's own for it would never arrive, and would keep the last frame for when it did.
+    this.surface = 0 - 1;
     this.es.line.surface(this.id, child, key);
   }
 

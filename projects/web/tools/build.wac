@@ -704,7 +704,7 @@ export string programSide() {
         // takes the browser a while (an offer, a description set) is answered when the document says so, and every
         // event of a connection waits in its own queue until the program asks for the next one.
         // BASE + 220: `wac.gpu` is at BASE + 200, and both were placed there on different branches.
-        const RTC = BASE + 220, RTC_COUNT = 9;
+        const RTC = BASE + 220, RTC_COUNT = 13;
         const rtcAsks = new Map(), rtcEvents = new Map(), rtcNext = new Map();
         let rtcIds = 0, rtcReq = 0;
         const rtcFlush = (pc) => {
@@ -729,6 +729,10 @@ export string programSide() {
             case 6: return send(["rtcClose", lo(a)]);
             case 7: return send(["rtcEnd", lo(a)]);
             case 8: { const pc = lo(a); (rtcNext.get(pc) ?? []).push(id); return queueMicrotask(() => rtcFlush(pc)); }
+            case 9: return rtcAsk(id, ["rtcAnswering", lo(a)]);
+            case 10: return rtcAsk(id, ["rtcCandidate", lo(a), text]);
+            case 11: return rtcAsk(id, ["rtcDescribed", lo(a)]);
+            case 12: return rtcAsk(id, ["rtcRoute", lo(a)]);
           }
         };
         const request = (op, id, a, b, text, bytes) => {
@@ -737,10 +741,8 @@ export string programSide() {
             if (typeof RTCPeerConnection === "undefined" && typeof window !== "undefined") {
               return answer(id, 9, "this browser has no RTCPeerConnection", NONE, 0n, 0n, 0);
             }
-            const v = dec.decode(bytes);
-            const want = (v.startsWith("^") ? v.slice(1) : v).split(".");
-            if (want[0] !== "1") return answer(id, 9, "wac.webrtc here is 1.0.0, which " + v + " does not allow", NONE, 0n, 0n, 0);
-            return answer(id, 0, "1.0.0", NONE, BigInt(RTC), BigInt(RTC_COUNT), 0);
+            if (!allows(dec.decode(bytes))) return answer(id, 9, "wac.webrtc here is 1.1.0, which " + dec.decode(bytes) + " does not allow", NONE, 0n, 0n, 0);
+            return answer(id, 0, "1.1.0", NONE, BigInt(RTC), BigInt(RTC_COUNT), 0);
           }
           if (op >= RTC && op < RTC + RTC_COUNT) return rtcOp(op - RTC, id, a, b, text, bytes);
           if (op === 68 && text === "wac.site") {
@@ -1303,7 +1305,8 @@ export string moduleSide() {
           mem().set(data, 0);
           return call(make, data.length);
         };
-        const fromWasm = (sh, w) => {
+        // An array of bytes is copied out of the module's memory, which the next call writes over, unless it is `lent`.
+        const fromWasm = (sh, w, lent) => {
           if (w === null || w === undefined) return null;
           switch (sh.kind) {
             case "void": return undefined;
@@ -1320,7 +1323,7 @@ export string moduleSide() {
                 const n = call("$bind$arr_u8_len", w);
                 call("$bind$mem_ensure", n);
                 call("$bind$arr_u8_to_mem", w);
-                return mem().slice(0, n);
+                return lent ? mem().subarray(0, n) : mem().slice(0, n);
               }
               const n = call("$bind$arr_" + sh.suffix + "_len", w);
               const out = [];
@@ -1364,7 +1367,10 @@ export string moduleSide() {
           wac[cb.field] = (slot, ...rest) => {
             const f = slots[j][slot];
             if (f === undefined) throw new Error("no function in slot " + slot + " of " + cb.type);
-            const out = f(...(cb.params ?? []).map((t, i) => fromWasm(shapeOf(t), rest[i])));
+            // **A canvas's pixels are lent** (web's `HOST_SURFACE_DRAW`, `HOST_SURFACE_DRAW_IN`): they are drawn, or copied to
+            // draw later, before the request is answered, and a copy of every frame is megabytes for the collector to find.
+            const lent = rest[0] === 900002 || rest[0] === 900003;
+            const out = f(...(cb.params ?? []).map((t, i) => fromWasm(shapeOf(t), rest[i], lent)));
             return cb.ret === "void" ? undefined : toWasm(cb.ret, out);
           };
         });
@@ -1715,6 +1721,10 @@ export string documentSide() {
         };
         const forget = (n) => {
           if (handleOf.has(n)) nodes.delete(handleOf.get(n));
+          // **A canvas handed to a worker is let go by both**: the program names it no more, and each side holds its pixels.
+          const s = n.__wacSurface;
+          if (s) { wacSurfaceEls.delete(s.id); emit(["surface", s.key, null, s.id]); }
+          if (n.shadowRoot) forget(n.shadowRoot);
           for (const k of n.childNodes ?? []) forget(k);
         };
         const blit = (ctx, w, h, rgba, x, y) => {
@@ -1786,15 +1796,25 @@ export string documentSide() {
           // crossing the browser announces.
           ch.bufferedAmountLowThreshold = 524288;
           const ev = (kind, data) => emit(["rtcEvent", pc, kind, dc, data ?? new Uint8Array(0), ch.bufferedAmount]);
-          ch.onopen = () => ev("open");
+          // Said once: a channel the peer opened may be open already when it is heard of, and its `open` fires after.
+          let opened = false;
+          const open = () => { if (!opened) { opened = true; ev("open"); } };
+          ch.onopen = open;
           ch.onmessage = (e) => ev("message", rtcBytes(e.data));
           ch.onclose = () => ev("close");
           ch.onerror = (e) => ev("error", new TextEncoder().encode(String(e?.error?.message ?? "data channel error")));
           ch.onbufferedamountlow = () => ev("low");
-          if (ch.readyState === "open") ev("open");
+          if (ch.readyState === "open") open();
         };
         const rtcDone = (req, p) => p.then((v) => emit(["rtcAnswer", req, true, v ?? ""]),
                                            (e) => emit(["rtcAnswer", req, false, String(e?.message ?? e)]));
+        // `f` of connection `pc`; one that is closed or that the browser could not make, or anything `f`
+        // throws, is an answer that says why, as a program waiting for one would otherwise wait for ever.
+        const rtcAt = async (pc, f) => {
+          const c = pcs.get(pc);
+          if (!c) throw new Error("there is no such connection: it was closed, or this browser makes none");
+          return f(c);
+        };
         const ops = {
           rtcNew: (pc, config) => {
             // A document with no RTCPeerConnection (WebKitGTK's has none) says so as the connection's state.
@@ -1804,19 +1824,37 @@ export string documentSide() {
             const c = new RTCPeerConnection(config ? JSON.parse(config) : {});
             pcs.set(pc, c);
             c.onconnectionstatechange = () => emit(["rtcEvent", pc, "state", 0, new TextEncoder().encode(c.connectionState), 0]);
+            c.onicecandidate = (e) => emit(["rtcEvent", pc, "candidate", 0,
+                                            new TextEncoder().encode(e.candidate ? JSON.stringify(e.candidate) : ""), 0]);
             c.ondatachannel = (e) => {
               const dc = ++rtcTheirs;
-              rtcWire(pc, dc, e.channel);
+              // Named before anything happens to it, which wiring it may say at once.
               emit(["rtcEvent", pc, "channel", dc, new TextEncoder().encode(e.channel.label), 0]);
+              rtcWire(pc, dc, e.channel);
             };
           },
           rtcChannel: (pc, dc, label, opts) => {
             const c = pcs.get(pc);
             if (c) rtcWire(pc, dc, c.createDataChannel(label, opts ? JSON.parse(opts) : {}));
           },
-          rtcOffer: (pc, req) => rtcDone(req, pcs.get(pc).createOffer().then((o) => o.sdp)),
-          rtcLocal: (pc, type, sdp, req) => rtcDone(req, pcs.get(pc).setLocalDescription({ type, sdp }).then(() => "")),
-          rtcRemote: (pc, type, sdp, req) => rtcDone(req, pcs.get(pc).setRemoteDescription({ type, sdp }).then(() => "")),
+          rtcOffer: (pc, req) => rtcDone(req, rtcAt(pc, (c) => c.createOffer().then((o) => o.sdp))),
+          rtcLocal: (pc, type, sdp, req) => rtcDone(req, rtcAt(pc, (c) => c.setLocalDescription({ type, sdp }).then(() => ""))),
+          rtcRemote: (pc, type, sdp, req) => rtcDone(req, rtcAt(pc, (c) => c.setRemoteDescription({ type, sdp }).then(() => ""))),
+          rtcAnswering: (pc, req) => rtcDone(req, rtcAt(pc, (c) => c.createAnswer().then((o) => o.sdp))),
+          rtcCandidate: (pc, json, req) => rtcDone(req, rtcAt(pc, (c) => c.addIceCandidate(json ? JSON.parse(json) : undefined).then(() => ""))),
+          rtcDescribed: (pc, req) => rtcDone(req, rtcAt(pc, (c) => {
+            if (!c.localDescription) throw new Error("no local description is set");
+            return c.localDescription.sdp;
+          })),
+          // The pair in use is the transport's to name; Firefox's transports do not, and it marks the pair instead.
+          rtcRoute: (pc, req) => rtcDone(req, rtcAt(pc, async (c) => {
+            const all = [...(await c.getStats()).values()], by = (id) => all.find((s) => s.id === id);
+            const pair = by(all.find((s) => s.type === "transport" && s.selectedCandidatePairId)?.selectedCandidatePairId)
+              ?? all.find((s) => s.type === "candidate-pair" && s.selected);
+            const local = by(pair?.localCandidateId), remote = by(pair?.remoteCandidateId);
+            if (!local || !remote) throw new Error("not connected");
+            return local.candidateType + " " + remote.candidateType + " " + local.protocol;
+          })),
           // **And what is queued, once a turn after sending.** `bufferedamountlow` fires only on a crossing, and a
           // channel the browser drains as fast as it is filled never crosses — so a program counting what it sent,
           // corrected only by that event, would count up to its bound and wait for ever.
@@ -2040,7 +2078,7 @@ export string documentSide() {
             let off;
             try { off = el.transferControlToOffscreen(); } catch { return; }
             const docId = ++wacSurfaceDocNext;
-            el.__wacSurface = { id: docId, w: el.width, h: el.height };
+            el.__wacSurface = { id: docId, key, w: el.width, h: el.height };
             el.setAttribute("data-wac-surface", String(docId));
             wacSurfaceEls.set(docId, el);
             emit(["surface", key, off, docId], [off]);
@@ -2370,11 +2408,17 @@ export string brokerClient() {
         if (s === undefined) { s = { canvas: null, ctx: null, docId: 0, pending: null }; wacSurfaces.set(key, s); }
         return s;
       };
+      // A null canvas is one the document has removed: what was kept for its key goes, here or in the child it was passed to.
       const wacSurfaceCame = (key, canvas, docId) => {
         const f = wacSurfaceForward.get(key);
         if (f !== undefined) {
-          wacSurfaceForward.delete(key);
-          wacChildren.get(f.child)?.send(["surface", f.key, canvas, docId], [canvas]);
+          if (canvas === null) wacSurfaceForward.delete(key);
+          wacChildren.get(f.child)?.send(["surface", f.key, canvas, docId], canvas === null ? [] : [canvas]);
+          return;
+        }
+        if (canvas === null) {
+          wacSurfaces.delete(key);
+          self.wacSurfaceById.delete(docId);
           return;
         }
         const s = wacSurfaceOf(key);

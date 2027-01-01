@@ -165,3 +165,69 @@ Deno.test("...and a socket this program dialled has no peer to report", async ()
     server.close();
   }
 });
+
+/**
+ * How many of 60 small messages, one every 16 ms, reach `peer` more than 15 ms after `send` was asked to send them. The
+ * peer says something small now and then too, which is what has a system put off its acknowledgements.
+ */
+async function late(send: (b: Uint8Array) => Promise<unknown>, peer: Deno.TcpConn): Promise<number> {
+  peer.setNoDelay(true);
+  const sentAt: number[] = [];
+  let seen = 0;
+  let slow = 0;
+  const heard = (async () => {
+    const into = new Uint8Array(256);
+    while (seen < 60) {
+      const n = await peer.read(into);
+      if (n === null) throw new Error(`closed after ${seen}`);
+      const now = performance.now();
+      for (let k = 0; k < n; k++) if (now - sentAt[seen++] > 15) slow++;
+    }
+  })();
+  const talks = setInterval(() => void peer.write(new Uint8Array(1)).catch(() => {}), 30);
+  try {
+    for (let k = 0; k < 60; k++) {
+      sentAt.push(performance.now());
+      await send(new Uint8Array(1));
+      await new Promise((r) => setTimeout(r, 16));
+    }
+    await heard;
+  } finally {
+    clearInterval(talks);
+  }
+  return slow;
+}
+
+Deno.test("small messages go at once, from either end", async () => {
+  // Kept back until the one before is acknowledged, about half of them are late here. Fewer than one in
+  // four is what is asked, since a busy machine is late with some by itself.
+  const w = denoWorld({ net: true });
+  const call = async (op: number, payload: Uint8Array<ArrayBufferLike>) =>
+    await w[op](payload as Uint8Array) as Uint8Array;
+  const sender = (h: number) => (b: Uint8Array) => {
+    const out = new Uint8Array(4 + b.length);
+    out.set(i32le(h), 0);
+    out.set(b, 4);
+    return call(OP.SEND, out);
+  };
+
+  const bound = await call(OP.LISTEN, listenPayload("127.0.0.1", 0));
+  const listener = readI32le(bound);
+  const pending = call(OP.ACCEPT, i32le(listener));
+  const client = await Deno.connect({ hostname: "127.0.0.1", port: readI32le(bound.subarray(4)) });
+  const accepted = readI32le(await pending);
+  const server = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  const dialled = readI32le(await call(OP.CONNECT, listenPayload("127.0.0.1", (server.addr as Deno.NetAddr).port)));
+  const other = await server.accept();
+  try {
+    const fromAccepted = await late(sender(accepted), client);
+    assertEquals(fromAccepted < 15, true, `${fromAccepted} of 60 late from an accepted socket`);
+    const fromDialled = await late(sender(dialled), other);
+    assertEquals(fromDialled < 15, true, `${fromDialled} of 60 late from a dialled one`);
+  } finally {
+    client.close();
+    other.close();
+    server.close();
+    for (const h of [accepted, dialled, listener]) await call(OP.CLOSE_SOCKET, i32le(h));
+  }
+});

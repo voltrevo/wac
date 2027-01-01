@@ -216,6 +216,27 @@ answered as the next read's fault. The client, and the tensor library built on i
 [wac-tensor](https://git.voltrevo.com/wac-tensor.git)'s `src/gpu/line.wac`; this package holds only the host, in
 `programSide`. A browser without WebGPU answers the lookup with why.
 
+## Peer connections — `wac.webrtc`
+
+A page built with `--grant webrtc` has the browser's own `RTCPeerConnection`, reduced to what a data channel needs:
+`Rtc.of(page.sys)`, `rtc.peer(config)`, and on that either side of a call. What happens to a connection comes in order from
+`next()`.
+
+| The side that dials | The side that is called |
+|---|---|
+| `channel(label, options)` | |
+| `offer()`, `setLocal("offer", sdp)`, and send it | `setRemote("offer", sdp)` |
+| | `answer()`, `setLocal("answer", sdp)`, and send it |
+| `setRemote("answer", sdp)` | |
+| `Open(dc)` | `Channel(dc, label)`, `Open(dc)` |
+
+Each side also hears its own addresses as `Candidate(json)`. Send each one on for the other's `addCandidate(json)`, or wait
+for the empty one that ends them and send `local()`, the description with all of them in it — but not for ever, as a browser
+may never end them: `local()` has the ones found so far. `route()` says how the two
+reached each other. Carrying the descriptions across is the program's: `wac.origin`'s WebSocket will do.
+[`example/peerpage.wac`](example/peerpage.wac) is both sides in one page, and `test/webrtc_live.test.ts` connects two of
+it in a browser.
+
 ## Testing a page without a browser
 
 `TestDoc` is such a host: `doc.page()` is a page over it, every request the program makes lands in its

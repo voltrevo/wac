@@ -2025,6 +2025,8 @@ fn serve(
             std::thread::spawn(move || {
                 let outcome = match std::net::TcpStream::connect((host.as_str(), port as u16)) {
                     Ok(s) => {
+                        // What a program sends goes at once: `OP.ACCEPT` in `packages/platform/host/deno.ts`.
+                        let _ = s.set_nodelay(true);
                         // The port this dialled *from*, which is what `Socket.port` is for on a
                         // connected socket — `platform.wac` distinguishes it from the peer's.
                         let local = s.local_addr().map(|a| a.port() as i32).unwrap_or(0);
@@ -2146,6 +2148,8 @@ fn serve(
                         // dialled *from* is of no use to anyone and would invite string parsing at
                         // every call site.
                         let who = peer.ip().to_string();
+                        // What a program sends goes at once: `OP.ACCEPT` in `packages/platform/host/deno.ts`.
+                        let _ = s.set_nodelay(true);
                         let local = s.local_addr().map(|a| a.port() as i32).unwrap_or(0);
                         let slot = table_handles.lock().unwrap().push(Handle::Net(Sock::Open(Arc::new(s))));
                         Outcome::Socket(slot, String::new(), who, local, FAULT_NONE)

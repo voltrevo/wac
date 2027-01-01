@@ -1,0 +1,73 @@
+// A page that makes canvases and removes them: one inside an element that is removed, one in a shadow root whose host is,
+// and those of a program in a window (`canvaschild.wac`), which this one passes down to it. What
+// `test/canvas_live.test.ts` builds and drives in a browser.
+
+import { Authority, Launch } from "std";
+import { Element, ElementEvent, Listen, Page } from "../src/page.wac";
+import { PageServer } from "../src/serve.wac";
+
+export async i32 main(Page page) {
+  Element holder = page.root().append("div");
+  Element box = holder.append("div");
+  Element canvas = drawn(box);
+  drawn(box.append("div").shadow());
+
+  Element again = page.root().append("button");
+  again.attr("id", "again");
+  again.text("Others");
+  again.on("click", Listen.none(), (ElementEvent e) => {
+    box.remove();
+    box = holder.append("div");
+    canvas = drawn(box);
+    drawn(box.append("div").shadow());
+  });
+
+  // The same canvas drawn once more, whole and in part, each once the canvas has arrived.
+  i32 times = 0;
+  Element redrawn = page.root().append("p");
+  redrawn.attr("id", "redrawn");
+  Element redraw = page.root().append("button");
+  redraw.attr("id", "redraw");
+  redraw.text("Draw");
+  redraw.on("click", Listen.none(), (ElementEvent e) => {
+    canvas.pixels(300, 200, filled(300 * 200, 0, 255));
+    canvas.pixelsIn(0, 0, 100, 100, filled(100 * 100, 255, 0));
+    times++;
+    redrawn.text("\{times}");
+  });
+
+  Element window = page.root().append("div");
+  Element close = page.root().append("button");
+  close.attr("id", "close");
+  close.text("Close");
+  close.on("click", Listen.none(), (ElementEvent e) => { window.remove(); });
+  match (await page.sys.files().readFile("child.wasm")) {
+    Ok(wasm): {
+      PageServer server = PageServer.into(page, window.shadow(), (string t) => { }, (string s) => { });
+      match (await page.sys.procs().spawnProviding(wasm, string[](), Authority.none(), [server.provider()], Launch.plain())) {
+        Ok(child): { server.forChild(child.handle); }
+        Err(e): { page.log("the window: \{e}"); }
+      }
+    }
+    Err(e): { }
+  }
+  return 0;
+}
+
+/** A canvas in `parent`, drawn all red. */
+Element drawn(Element parent) {
+  Element canvas = parent.append("canvas");
+  canvas.pixels(300, 200, filled(300 * 200, 255, 0));
+  return canvas;
+}
+
+/** `n` pixels of that much red and green. */
+u8[] filled(i32 n, i32 red, i32 green) {
+  u8[] rgba = u8[].filled(n * 4, 255 as u8);
+  for (i32 i = 0; i < n; i++) {
+    rgba[i * 4] = red as~ u8;
+    rgba[i * 4 + 1] = green as~ u8;
+    rgba[i * 4 + 2] = 0 as u8;
+  }
+  return rgba;
+}

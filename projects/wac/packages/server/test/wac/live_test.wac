@@ -292,6 +292,38 @@ export string test_keep_alive_two_requests_one_connection(Sys sys) {
   return t.report();
 }
 
+/**
+ * Two clients on kept-alive connections, the first leaves and a third comes: the V8 host gave the third the second's
+ * handle, and each was then answered for the other (`packages/platform/test/wac/ownsocket_test.wac`).
+ */
+export string test_a_client_that_comes_after_another_left_is_answered_for_itself(Sys sys) {
+  Clock clock = sys.clock();
+  Net net = sys.net();
+  Procs procs = sys.procs();
+  T t = T.create();
+  Server s = startServer(t, sys.stderr(), clock, sys.env(), sys.files(), net, procs, "comeandgo", "");
+  if (s.port < 0) { stop(procs, s.d); return t.report(); }
+
+  fn<string(Socket, string)> asked = (Socket sock, string who) => {
+    sock.send("GET /echo?who=\{who} HTTP/1.1\r\nHost: a\r\n\r\n".toBytes()).wait();
+    string said = readOnce(clock, sock, PATIENCE);
+    return contains(said, "\"\{who}\"") && responses(said) == 1 ? who : "not \{who}: \{said}";
+  };
+  Socket first = flatten(net.connect("127.0.0.1", s.port).wait()).unwrap();
+  t.eqStr(asked(first, "first"), "first", "the first client");
+  Socket second = flatten(net.connect("127.0.0.1", s.port).wait()).unwrap();
+  t.eqStr(asked(second, "second"), "second", "the second");
+  first.close();
+  clock.sleepMillis(200).wait();                          // for the server to close its end
+  Socket third = flatten(net.connect("127.0.0.1", s.port).wait()).unwrap();
+  t.eqStr(asked(third, "third"), "third", "a third, once the first has left");
+  t.eqStr(asked(second, "second"), "second", "the second, once the third has come");
+  second.close();
+  third.close();
+  stop(procs, s.d);
+  return t.report();
+}
+
 export string test_pipelining_two_requests_in_one_packet(Sys sys) {
   Output err = sys.stderr();
   Clock clock = sys.clock();

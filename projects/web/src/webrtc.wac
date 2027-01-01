@@ -1,9 +1,16 @@
 // `wac.webrtc`: WebRTC peer connections and data channels, for a page built with `--grant webrtc`.
 //
-// **The browser's own WebRTC, as values.** A program makes a peer connection, data channels on it, an offer, and sets
-// descriptions — the RTCPeerConnection API, reduced to what a data channel needs. The document holds the objects (a
-// worker has no RTCPeerConnection); the program holds numbers for them, and what happens to them — a channel opened,
-// a message, a channel closed, the connection's state — arrives in order from `next()`.
+// **The browser's own WebRTC, as values.** A program makes a peer connection, data channels on it, an offer or an
+// answer, sets descriptions, and hears and adds candidates — the RTCPeerConnection API, reduced to what a data channel
+// needs. The document holds the objects (a worker has no RTCPeerConnection); the program holds numbers for them, and
+// what happens to them — a channel opened, a message, a channel closed, the connection's state — arrives in order from
+// `next()`.
+//
+// **Either side of a call.** The side that dials makes a channel, an `offer` and sets it local; the side that is called
+// sets that remote, makes an `answer`, and hears the channel as `Channel`. The addresses each may be reached at arrive
+// as `Candidate` once its local description is set: send each on as it comes, for the other side's `addCandidate`, or
+// wait for the empty one that ends them and send `local()`, which has them all in it. Bound that wait: a browser may
+// never end them, and `local()` has the ones found so far.
 //
 // **It is the transport and nothing above it.** Signalling, identity and whatever protocol rides the channels are the
 // program's: wac-kps dials a KPS listener with this, munging its offer and synthesising the listener's answer as the
@@ -25,6 +32,10 @@ static i32 RTC_SEND = 5;
 static i32 RTC_CLOSE = 6;
 static i32 RTC_END = 7;
 static i32 RTC_NEXT = 8;
+static i32 RTC_ANSWER = 9;
+static i32 RTC_CANDIDATE = 10;
+static i32 RTC_DESCRIBED = 11;
+static i32 RTC_ROUTE = 12;
 
 /** Something that happened to a peer connection or one of its channels. */
 export enum RtcEvent {
@@ -42,6 +53,18 @@ export enum RtcEvent {
   State(string state),
   /** Channel `dc`'s queue of unsent bytes has fallen to `buffered`. */
   Low(i32 dc, i64 buffered),
+  /** An address this side may be reached at, as RTCIceCandidateInit JSON for the peer's `addCandidate`; "" when there are no more. */
+  Candidate(string candidate),
+}
+
+/**
+ * How a connection reaches its peer: what kind of address each end is using — `host` (its own), `srflx` or `prflx` (its
+ * router's), `relay` (a TURN server's) — and `udp` or `tcp`.
+ */
+export struct RtcRoute {
+  string local;
+  string remote;
+  string protocol;
 }
 
 /** The capability: peer connections are made from it. */
@@ -51,7 +74,7 @@ export struct Rtc {
 
   /** `wac.webrtc`, if the page was built to have it; `Err` says why not. */
   async Result<Rtc, string> of(Sys sys) {
-    Answer found = await ask(sys.host, OP_CAPABILITY(), 0 as i64, 0 as i64, WEBRTC_CAPABILITY(), "^1".toBytes());
+    Answer found = await ask(sys.host, OP_CAPABILITY(), 0 as i64, 0 as i64, WEBRTC_CAPABILITY(), "^1.1".toBytes());
     if (found.fault != FAULT_NONE()) { return Result.Err(found.text); }
     return Result.Ok(Rtc(sys, found.n as~ i32));
   }
@@ -84,6 +107,13 @@ export struct PeerConnection {
     return Result.Ok(string.fromBytes(a.bytes));
   }
 
+  /** An answer's SDP, once the peer's offer is the remote description. */
+  async Result<string, string> answer(this) {
+    Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_ANSWER, this.id as i64, 0 as i64, "", u8[]());
+    if (a.fault != FAULT_NONE()) { return Result.Err(a.text); }
+    return Result.Ok(string.fromBytes(a.bytes));
+  }
+
   /** Set the local description (`type` is `offer` or `answer`). */
   async Result<bool, string> setLocal(this, string type, string sdp) {
     Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_LOCAL, this.id as i64, 0 as i64, type, sdp.toBytes());
@@ -94,6 +124,30 @@ export struct PeerConnection {
   async Result<bool, string> setRemote(this, string type, string sdp) {
     Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_REMOTE, this.id as i64, 0 as i64, type, sdp.toBytes());
     return a.fault == FAULT_NONE() ? Result.Ok(true) : Result.Err(a.text);
+  }
+
+  /** The local description as it is now, with every candidate found so far: all of them, after an empty `Candidate`. */
+  async Result<string, string> local(this) {
+    Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_DESCRIBED, this.id as i64, 0 as i64, "", u8[]());
+    if (a.fault != FAULT_NONE()) { return Result.Err(a.text); }
+    return Result.Ok(string.fromBytes(a.bytes));
+  }
+
+  /** Add an address the peer may be reached at: what its `Candidate` said. The remote description has to be set first. */
+  async Result<bool, string> addCandidate(this, string candidate) {
+    Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_CANDIDATE, this.id as i64, 0 as i64, candidate, u8[]());
+    return a.fault == FAULT_NONE() ? Result.Ok(true) : Result.Err(a.text);
+  }
+
+  /** How the connection reaches its peer. `Err` until it is connected. */
+  async Result<RtcRoute, string> route(this) {
+    Answer a = await ask(this.rtc.sys.host, this.rtc.base + RTC_ROUTE, this.id as i64, 0 as i64, "", u8[]());
+    if (a.fault != FAULT_NONE()) { return Result.Err(a.text); }
+    string said = string.fromBytes(a.bytes);
+    i32 one = said.indexOf(" ");
+    string rest = said.slice(one + 1, said.len());
+    i32 two = rest.indexOf(" ");
+    return Result.Ok(RtcRoute(said.slice(0, one), rest.slice(0, two), rest.slice(two + 1, rest.len())));
   }
 
   /** Send a binary message on channel `dc`. Nothing is answered: the channel's events say what became of it. */
@@ -122,6 +176,7 @@ export struct PeerConnection {
     if (kind == "error") { return RtcEvent.Error(dc, string.fromBytes(a.bytes)); }
     if (kind == "channel") { return RtcEvent.Channel(dc, string.fromBytes(a.bytes)); }
     if (kind == "low") { return RtcEvent.Low(dc, a.m); }
+    if (kind == "candidate") { return RtcEvent.Candidate(string.fromBytes(a.bytes)); }
     return RtcEvent.State(string.fromBytes(a.bytes));
   }
 }

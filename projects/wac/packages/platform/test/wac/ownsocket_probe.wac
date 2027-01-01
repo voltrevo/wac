@@ -1,0 +1,21 @@
+// An echo server, for `ownsocket_test.wac`: what a connection says is said back to it.
+
+import { Socket, Sys } from "std";
+
+async void serve(Socket sock) {
+  while (true) {
+    auto got = await sock.recv();
+    if (got.isErr()) { break; }
+    match (got.ok()!) {
+      Data(bytes): { await sock.send(bytes); }
+      default: { break; }
+    }
+  }
+  sock.close();
+}
+
+export async i32 main(Sys sys) {
+  auto l = (await sys.net().listen("127.0.0.1", 0)).unwrap();
+  await sys.stdout().line("listening on \{l.port}.");
+  while (true) { serve((await l.accept()).unwrap()); }
+}

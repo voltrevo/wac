@@ -15,9 +15,7 @@ import * as nodeNetMod from "node:net";
 import * as nodeDgramMod from "node:dgram";
 
 function wrapSock(sock) {
-  // **What a program sends goes out when it sends it.** Without this the second of two small sends waits
-  // until the other end acknowledges the first, which it may put off for 40 ms: Nagle's algorithm, on by
-  // default. A program with many small pieces to send can join them itself; one that waits cannot be hurried.
+  // What a program sends goes at once, as in the Deno host: see `OP.ACCEPT` there.
   sock.setNoDelay(true);
   const queue = [];
   let ended = false;
