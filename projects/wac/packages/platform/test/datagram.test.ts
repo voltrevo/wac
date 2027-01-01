@@ -114,6 +114,26 @@ Deno.test("one socket answers two peers, which is what a server does", async () 
   }
 });
 
+Deno.test("a closed socket gives its port back, and ends the read that waits on it", async () => {
+  const w = denoWorld({ net: true });
+  const call = async (op: number, payload: Uint8Array<ArrayBufferLike>) =>
+    await w[op](payload as Uint8Array) as Uint8Array;
+
+  const bound = await call(OP.BIND_DATAGRAM, bindPayload("127.0.0.1", 0));
+  const port = readI32le(bound.subarray(4));
+  const waiting = call(OP.RECEIVE_FROM, bound.subarray(0, 4)).then(() => "a datagram", () => "ended");
+  await call(OP.CLOSE_SOCKET, bound.subarray(0, 4));
+
+  let late: number | undefined;
+  const patience = new Promise<string>((done) => late = setTimeout(() => done("still waiting"), 1000));
+  assertEquals(await Promise.race([waiting, patience]), "ended", "the read that was waiting");
+  clearTimeout(late);
+
+  const again = await call(OP.BIND_DATAGRAM, bindPayload("127.0.0.1", port));
+  assertEquals(readI32le(again.subarray(4)), port, "the same port, bound again");
+  await call(OP.CLOSE_SOCKET, again.subarray(0, 4));
+});
+
 Deno.test("without the network grant, binding is refused rather than bound", async () => {
   const tryBind = async (net: boolean): Promise<string> => {
     const w = denoWorld({ net });

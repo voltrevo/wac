@@ -1013,6 +1013,8 @@ export function denoWorld(opts: DenoWorldOptions = {}): Handlers {
       // every path would otherwise have to track which paths had already done it.
       try { sockets.get(h)?.close(); } catch { /* already closed */ }
       try { listeners.get(h)?.close(); } catch { /* already closed */ }
+      // Until 2027-01-01 a datagram socket was left open here, and its port stayed taken.
+      try { datagrams.get(h)?.close(); } catch { /* already closed */ }
       // Closing a child's handle ends its standard input *and* stops it. A program that
       // wants only the first should stop sending and wait for its output to end.
       try { children.get(h)?.in.end(); children.get(h)?.kill(); } catch { /* gone */ }
@@ -1027,6 +1029,7 @@ export function denoWorld(opts: DenoWorldOptions = {}): Handlers {
       // down with it, on a call platform.wac describes as ordinary.
       sockets.delete(h);
       listeners.delete(h);
+      datagrams.delete(h);
       errStreams.delete(h);
       fsChannels.delete(h);
       return EMPTY;
