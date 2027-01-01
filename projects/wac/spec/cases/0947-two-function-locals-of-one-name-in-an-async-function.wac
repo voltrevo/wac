@@ -1,0 +1,14 @@
+// expect: f() = 12
+// why: two locals of one name in separate blocks of an `async` function are two variables, and calling the second calls
+//      the function it holds, not the first one's
+// spec: §wac-async-eager-2rf9kdp
+async i32 one() { return 1; }
+
+async i32 go() {
+  i32 s = 0;
+  { fn<i32()> h = () => 1; await one(); s = h(); }
+  { fn<i32()> h = () => 2; await one(); s = s * 10 + h(); }
+  return s;
+}
+
+export i32 f() { return go().wait()!; }

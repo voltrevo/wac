@@ -1,0 +1,19 @@
+// expect: f() = 12
+// why: a `match` binding that holds a function can be called after an `await` in the arm, also when an earlier local of
+//      the body has its name
+// spec: §wac-async-eager-2rf9kdp
+enum Box { Has(fn<i32()> g), Empty }
+
+async i32 one() { return 1; }
+
+async i32 go(Box b) {
+  i32 s = 0;
+  { fn<i32()> h = () => 1; await one(); s = h(); }
+  match (b) {
+    Has(h): { await one(); s = s * 10 + h(); }
+    Empty: { }
+  }
+  return s;
+}
+
+export i32 f() { return go(Box.Has(() => 2)).wait()!; }

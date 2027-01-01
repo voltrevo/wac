@@ -132,6 +132,12 @@ struct CopyMode {
   string renFrom;
   i32 renTo;
   /**
+   * Whether a call of `renFrom` is a call through the local, and so renamed with its other reads. The
+   * parser reads `h(x)` as a construction, and `h` there is a function of the file when the local of
+   * that name holds no function (`calledThrough`).
+   */
+  bool renCalls;
+  /**
    * Where `break` and `continue` go in the statement being copied — so an arm of a value-giving
    * `match` that leaves with one reaches the loop's state rather than the dispatch loop around the
    * machine, which is the only real loop left after flattening (`issues/lang/0362a`: such an arm
@@ -188,7 +194,7 @@ struct CopyMode {
   i32 renHits;
 
   CopyMode create(i32[] next) {
-    return CopyMode(false, "", 0 - 1, 0 - 1, 0 - 1, string[].filled(16, ""), 0, next, Stmt[](), 0, false, false,
+    return CopyMode(false, "", 0 - 1, false, 0 - 1, 0 - 1, string[].filled(16, ""), 0, next, Stmt[](), 0, false, false,
                     0, false, string[](), i32[](), 0, Stmt[](), "", Stmt[](), i32[](), Ty[](), 0, 0);
   }
 
@@ -771,6 +777,12 @@ Expr subExpr(Ctx c, Expr e) {
             Expr callee = subExpr(c, Expr(ExprKind.Ident(ctok), e.line, e.col));
             return Expr(ExprKind.Call(callee, subExprs(c, args), Ty[]()), e.line, e.col);
           }
+          // **A renamed local is called under its new name.** Left as written, the call went to the
+          // earlier local of that name — another function, or null before its block had run.
+          if (cargs.len() == 0 && named.len() == 0 && c.copy.renCalls && renamesTok(c, ctok)) {
+            Ty callee = Ty(TyKind.Named(c.copy.renTo, Ty[]()), ctype.line, ctype.col);
+            return Expr(ExprKind.Construct(callee, subExprs(c, args), NamedArg[]()), e.line, e.col);
+          }
         }
         default: { }
       }
@@ -934,7 +946,7 @@ bool renamesTok(Ctx c, i32 tok) {
 /** Whether `body` reads `name` anywhere — a rename of it that fires, and is thrown away. */
 bool mentions(Rz z, Stmt[] body, string name, i32 any) {
   i32 before = z.c.copy.renHits;
-  renameIn(z, body, name, any);
+  renameIn(z, body, name, any, !fileNames(z.prog, z.c.src, z.c.lexed, name));
   return z.c.copy.renHits != before;
 }
 
@@ -2939,31 +2951,92 @@ struct Seen {
   }
 }
 
-/** `body` read with the local `from` called `to`, up to wherever another declaration of `from` takes over. */
-Stmt[] renameIn(Rz z, Stmt[] body, string from, i32 to) {
+/**
+ * Whether `name(…)` calls through a local of that name declared as `t`. A `fn` type says so. A type
+ * with a name, or a `typeof` — which is how a `match` binding's is written — does not say, and then
+ * it is the local whenever the file has nothing else of that name to call.
+ */
+bool calledThrough(Program prog, u8[] src, Lexed lexed, Ty t, string name) {
+  match (t.kind) {
+    Funcref(ret, params): { return true; }
+    Named(tok, typeArgs): { return !fileNames(prog, src, lexed, name); }
+    TypeOf(e): { return !fileNames(prog, src, lexed, name); }
+    TypeofExpr(e): { return !fileNames(prog, src, lexed, name); }
+    default: { return false; }
+  }
+}
+
+/** Whether `name` is declared or imported at file scope as something `name(…)` could mean. */
+bool fileNames(Program prog, u8[] src, Lexed lexed, string name) {
+  for (i32 d = 0; d < prog.decls.len(); d++) {
+    match (prog.decls[d].kind) {
+      Import(pathTok, prefixTok, items): {
+        for (i32 i = 0; i < items.len(); i++) {
+          i32 tok = items[i].aliasTok >= 0 ? items[i].aliasTok : items[i].nameTok;
+          if (synthTextAt(src, lexed, tok) == name) { return true; }
+        }
+      }
+      Func(nameTok, returnType, params, body, exported, typeParams, isAsync): {
+        if (synthTextAt(src, lexed, nameTok) == name) { return true; }
+      }
+      StructDecl(nameTok, parentTok, fields, methods, exported, isConst, typeParams): {
+        if (synthTextAt(src, lexed, nameTok) == name) { return true; }
+      }
+      EnumDecl(nameTok, variants, exported, methods, typeParams): {
+        if (synthTextAt(src, lexed, nameTok) == name) { return true; }
+        for (i32 i = 0; i < variants.len(); i++) {
+          if (synthTextAt(src, lexed, variants[i].nameTok) == name) { return true; }
+        }
+      }
+      StaticDecl(nameTok, type, init, exported): {
+        if (synthTextAt(src, lexed, nameTok) == name) { return true; }
+      }
+      TypeDecl(nameTok, typeParams, alias, body, exported): {
+        if (synthTextAt(src, lexed, nameTok) == name) { return true; }
+      }
+      default: { }
+    }
+  }
+  return false;
+}
+
+/** `calledThrough`, asked while the body is being split. */
+bool callsLocal(Rz z, Ty t, string name) { return calledThrough(z.prog, z.c.src, z.c.lexed, t, name); }
+
+/**
+ * `body` read with the local `from` called `to`, up to wherever another declaration of `from` takes
+ * over; `calls` says whether `from(…)` is a call through it (`callsLocal`).
+ */
+Stmt[] renameIn(Rz z, Stmt[] body, string from, i32 to, bool calls) {
   Ctx c = z.c;
   string was = c.copy.renFrom;
   i32 wasTo = c.copy.renTo;
+  bool wasCalls = c.copy.renCalls;
   c.copy.renFrom = from;
   c.copy.renTo = to;
+  c.copy.renCalls = calls;
   Stmt[] out = subBody(c, body, true, 0 - 1, 0 - 1);
   c.copy.renFrom = was;
   c.copy.renTo = wasTo;
+  c.copy.renCalls = wasCalls;
   return out;
 }
 
-/** `e` read with `from` called `to`. */
-Expr renameE(Rz z, Expr e, string from, i32 to) {
+/** `e` read with `from` called `to`, as `renameIn` reads a body. */
+Expr renameE(Rz z, Expr e, string from, i32 to, bool calls) {
   Ctx c = z.c;
   string was = c.copy.renFrom;
   i32 wasTo = c.copy.renTo;
+  bool wasCalls = c.copy.renCalls;
   bool lam = c.inLam[0];
   c.copy.renFrom = from;
   c.copy.renTo = to;
+  c.copy.renCalls = calls;
   c.inLam[0] = true;
   Expr out = subExpr(c, e);
   c.copy.renFrom = was;
   c.copy.renTo = wasTo;
+  c.copy.renCalls = wasCalls;
   c.inLam[0] = lam;
   return out;
 }
@@ -2990,7 +3063,7 @@ Stmt[] uniqueLocals(Rz z, Stmt[] body, Seen seen) {
           cur[i] = Stmt(StmtKind.Var(type, t, init, isConst), s.line, s.col);
           Stmt[] rest = Stmt[].filled(cur.len() - i - 1, s);
           for (i32 j = i + 1; j < cur.len(); j++) { rest[j - i - 1] = cur[j]; }
-          Stmt[] renamed = renameIn(z, rest, nm, t);
+          Stmt[] renamed = renameIn(z, rest, nm, t, callsLocal(z, type, nm));
           for (i32 j = i + 1; j < cur.len(); j++) { cur[j] = renamed[j - i - 1]; }
         } else {
           seen.add(nm);
@@ -3018,10 +3091,11 @@ Stmt[] uniqueLocals(Rz z, Stmt[] body, Seen seen) {
               string nm = rzText(z, itok);
               if (seen.has(nm)) {
                 i32 t = freshTmp(z);
+                bool calls = callsLocal(z, it, nm);
                 i2 = Stmt(StmtKind.Var(it, t, iinit, iconst), init!.line, init!.col);
-                if (cond is not null) { c2 = renameE(z, cond!, nm, t); }
-                if (update is not null) { u2 = renameIn(z, Stmt[].filled(1, update!), nm, t)[0]; }
-                b2 = renameIn(z, b, nm, t);
+                if (cond is not null) { c2 = renameE(z, cond!, nm, t, calls); }
+                if (update is not null) { u2 = renameIn(z, Stmt[].filled(1, update!), nm, t, calls)[0]; }
+                b2 = renameIn(z, b, nm, t, calls);
               } else {
                 seen.add(nm);
               }
@@ -3037,7 +3111,8 @@ Stmt[] uniqueLocals(Rz z, Stmt[] body, Seen seen) {
         Stmt[] b2 = b;
         if (seen.has(nm)) {
           tok = freshTmp(z);
-          b2 = renameIn(z, b, nm, tok);
+          bool calls = elemTy is null ? !fileNames(z.prog, z.c.src, z.c.lexed, nm) : callsLocal(z, elemTy!, nm);
+          b2 = renameIn(z, b, nm, tok, calls);
         } else {
           seen.add(nm);
         }
@@ -3068,8 +3143,10 @@ Stmt[] uniqueLocals(Rz z, Stmt[] body, Seen seen) {
             if (seen.has(bn)) {
               i32 fresh = freshTmp(z);
               toks[k] = fresh;
-              body = renameIn(z, body, bn, fresh);
-              if (av is not null) { av = renameE(z, av!, bn, fresh); }
+              // A binding writes no type, so the file's names are all there is to go by.
+              bool calls = !fileNames(z.prog, z.c.src, z.c.lexed, bn);
+              body = renameIn(z, body, bn, fresh, calls);
+              if (av is not null) { av = renameE(z, av!, bn, fresh, calls); }
             } else {
               seen.add(bn);
             }
@@ -3956,10 +4033,7 @@ Stmt[]? machineOf(Lw w, Site at, Stmt[] body, Ty ret, string[] extra) {
   for (i32 i = 0; i < extra.len(); i++) { names[plan.hoist.len() + i] = extra[i]; }
   string fns = "";
   for (i32 i = 0; i < plan.hoist.len(); i++) {
-    match (plan.hoistTy[i].kind) {
-      Funcref(fret, fparams): { fns = fns + "|" + names[i] + "|"; }
-      default: { }
-    }
+    if (calledThrough(w.prog, w.src, w.lexed, plan.hoistTy[i], names[i])) { fns = fns + "|" + names[i] + "|"; }
   }
   Ctx c = Ctx(w.first, w.ups, w.args, at.line, at.col, names, w.src, w.lexed, c0.col2, c0.inLam,
               c0.finState, c0.stepWyr, c0.copy, fns);
